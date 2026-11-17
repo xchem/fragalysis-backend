@@ -1,5 +1,7 @@
+import copy
 import hashlib
 import logging
+import re
 from typing import Any, Generator
 
 import numpy as np
@@ -38,6 +40,7 @@ from .models import (
     SiteObservationTag,
     SiteObvsSiteObservationTag,
     TagCategory,
+    TagTemplate,
     Target,
     Xtalform,
     XtalformQuatAssembly,
@@ -47,6 +50,8 @@ from .utils import alphanumerator, clean_object_id
 
 logger = logging.getLogger(__name__)
 
+# Categories of the tags the target loader generates from XChemAlign
+# output, they aren't curated in metadata.csv
 TAG_CATEGORIES = (
     'ConformerSites',
     'CanonSites',
@@ -54,7 +59,67 @@ TAG_CATEGORIES = (
     'Quatassemblies',
     'Crystalforms',
 )
-CURATED_TAG_CATEGORIES = ('Series', 'Forum', 'Other')
+
+# The 'All' tag of each side, in a category of its own. Every
+# observation gets it automatically (TagManager.tag_all), so it's not
+# in metadata.csv
+ALL_CATEGORIES = ('All data', 'All designs')
+
+# Categories users don't apply templates from: the automatic ones (XCA,
+# 'All', and 'Other' for the upload tag) and the legacy ones nobody adds
+# to any more. Site and User defined tags are created, not applied
+CLOSED_CATEGORIES = (*TAG_CATEGORIES, *ALL_CATEGORIES, 'Other', 'Series', 'Forum')
+
+
+def side(is_hit: bool) -> str:
+    """Side of a category (TagCategory.is_hit) in messages."""
+    return 'hit' if is_hit else 'design'
+
+
+# Design tags assigned automatically at computed set upload: SDF
+# property -> (tag category, {value in property: tag name})
+DESIGN_TAG_RULES: dict[str, tuple[str, dict[str, str]]] = {
+    'compound_tags': (
+        'Compound',
+        {
+            'building block': 'Building block',
+            'product': 'Product',
+            'catalogue': 'Catalogue',
+        },
+    ),
+    'pose_tags': (
+        'Pose',
+        {
+            'scaffold': 'Scaffold',
+            'elaboration': 'Elaboration',
+            'cycle01': 'Cycle01',
+            'cycle02': 'Cycle02',
+            'cycle03': 'Cycle03',
+            'cycle04': 'Cycle04',
+            'cycle05': 'Cycle05',
+        },
+    ),
+    'enumeration_method': (
+        'Enumeration Method',
+        {
+            'fragmenstein': 'Fragmenstein',
+            'knitwork_pure': 'Knitwork pure',
+            'knitwork_impure': 'Knitwork impure',
+            'terass': 'TERASS',
+            'syndirella': 'Syndirella',
+        },
+    ),
+    'pose_method': (
+        'Pose Method',
+        {
+            'fragmenstein': 'Fragmenstein',
+            'terass': 'TERASS',
+            'mocassin': 'MoCASSIn',
+            'gnina': 'GNINA',
+        },
+    ),
+}
+DESIGN_TAG_FIELDS = tuple(DESIGN_TAG_RULES.keys())
 
 META_HEADER = {
     'Code': 'code',
@@ -78,9 +143,7 @@ class TagSubquery(Subquery):
             pk=Subquery(
                 SiteObvsSiteObservationTag.objects.filter(
                     site_observation=OuterRef(OuterRef('pk')),
-                    site_obvs_tag__category=TagCategory.objects.get(
-                        category=category,
-                    ),
+                    site_obvs_tag__template__category__category=category,
                 ).values('site_obvs_tag')[:1]
             )
         ).annotate(
@@ -104,9 +167,7 @@ class UploadTagSubquery(Subquery):
             pk=Subquery(
                 SiteObvsSiteObservationTag.objects.filter(
                     site_observation=OuterRef(OuterRef('pk')),
-                    site_obvs_tag__category=TagCategory.objects.get(
-                        category=category,
-                    ),
+                    site_obvs_tag__template__category__category=category,
                 ).values('site_obvs_tag')[:1]
             )
         ).values('upload_name')[0:1]
@@ -123,9 +184,7 @@ class ShortTagSubquery(Subquery):
             pk=Subquery(
                 SiteObvsSiteObservationTag.objects.filter(
                     site_observation=OuterRef(OuterRef('pk')),
-                    site_obvs_tag__category=TagCategory.objects.get(
-                        category=category,
-                    ),
+                    site_obvs_tag__template__category__category=category,
                 ).values('site_obvs_tag')[:1]
             )
         ).values('short_tag')[0:1]
@@ -158,11 +217,42 @@ class CustomIdentifierSubquery(Subquery):
 
 
 def get_tag_cols(columns):
+    # curated tag columns are labelled '[category] tag name', XCA and
+    # 'All' tags aren't curated
     return [
         k
         for k in columns
-        if any(k.startswith(f'[{cat}]') for cat in CURATED_TAG_CATEGORIES)
+        if k.startswith('[')
+        and ']' in k
+        and not any(
+            k.startswith(f'[{cat}]') for cat in (*TAG_CATEGORIES, *ALL_CATEGORIES)
+        )
     ]
+
+
+def tag_column_label(so_tag: SiteObservationTag) -> str:
+    """metadata.csv column label for a curated tag, '[Data type] Fragment
+    screen'. Copies of Site and User defined tags share the name, they
+    go by their upload_name, '[Site] Pocket (2)'.
+    """
+    name = so_tag.upload_name if so_tag.template.extendable else so_tag.tag
+    return f'[{so_tag.tag_category.category}] {name}'
+
+
+def resolve_tag_column(label: str) -> tuple[TagCategory | None, str, str | None]:
+    """Parse a metadata.csv tag column label.
+
+    Returns (category, tag name, error message). Category is None when
+    it couldn't be resolved.
+    """
+    category_label, tagname = strip_catname(label)
+    if not category_label:
+        return None, tagname, f'Category name not given for tag {label}'
+
+    try:
+        return TagCategory.objects.get(category=category_label), tagname, None
+    except TagCategory.DoesNotExist:
+        return None, tagname, f"Unknown category name '{category_label}'"
 
 
 def strip_alias(alias: str) -> str:
@@ -187,10 +277,12 @@ def strip_catname(tag: str) -> tuple[str | None, str]:
     return category_name, tagname
 
 
-def validate_aliases(df) -> tuple[list[tuple[str, str]], list[str]]:
+def validate_aliases(df) -> tuple[list[tuple[str, str, str]], list[str]]:
     """Check upload name and alias combinations.
 
-    Each upload name should have only one alias and vice versa.
+    Each upload name should have only one alias and vice versa. Returns
+    (category, upload name, alias) triples, upload names are only
+    unique within a category.
     """
     result = []
     errors = []
@@ -207,7 +299,7 @@ def validate_aliases(df) -> tuple[list[tuple[str, str]], list[str]]:
             )
             if len(name_groups) == 1:
                 # key in this name_groups is tuple(upload_name, alias)
-                result.append(next(iter(name_groups.keys())))
+                result.append((cat, *next(iter(name_groups.keys()))))
             else:
                 # this means multiple groups, multiple aliases for the same tag
                 msg = f"Inconsistent aliases for tag '{tag}': " + ':'.join(
@@ -254,14 +346,34 @@ def get_metadata_fields(target: Target) -> tuple[list[str], dict[str, Any], list
     values.append(next(iter(POSE_COL.values())))
     header.append(next(iter(POSE_COL.keys())))
 
-    for tag in SiteObservationTag.objects.filter(
-        category__in=TagCategory.objects.filter(category__in=CURATED_TAG_CATEGORIES),
-        target=target,
-    ):
-        tagname = get_ann_tag(tag.tag)  # type: ignore[attr-defined]
+    # ... then the curated tags: the target's tags, and an empty column
+    # for every ontology tag the target doesn't have yet, so it can be
+    # ticked in the file (sync_curated_tags creates it then) ...
+    tag_columns = [
+        (so_tag, CuratedTagSubquery(so_tag)) for so_tag in curated_tags(target)
+    ]
+    unused = (
+        TagTemplate.objects.filter(extendable=False)
+        .exclude(category__category__in=CLOSED_CATEGORIES)
+        .exclude(siteobservationtag__target=target)
+        .select_related('category')
+    )
+    tag_columns.extend(
+        (new_template_tag(target, template), Value(False)) for template in unused
+    )
+    tag_columns.sort(
+        key=lambda column: (
+            not column[0].tag_category.is_hit,
+            column[0].tag_category.category,
+            tag_column_label(column[0]),
+        )
+    )
+    for so_tag, annotation in tag_columns:
+        label = tag_column_label(so_tag)
+        tagname = get_ann_tag(label)
         values.append(tagname)
-        header.append(f'[{tag.category}] {tag.tag}')  # type: ignore[attr-defined]
-        annotations[tagname] = CuratedTagSubquery(tag)
+        header.append(label)
+        annotations[tagname] = annotation
 
     # fmt: off
 
@@ -332,6 +444,27 @@ def load_tags_from_file(filename: str, target: Target, user: User | None = None)
 
     try:
         df = pd.read_csv(filename)
+    except pd.errors.EmptyDataError:
+        msg = f'{filename} is empty'
+        errors.append(msg)
+        logger.error(msg)
+        return errors
+    except pd.errors.ParserError as exc:
+        # a malformed CSV is the user's file, not a server error. The
+        # usual case is a row longer than the header
+        logger.error('%s could not be parsed: %s', filename, exc)
+        fields = re.search(r'Expected (\d+) fields in line (\d+), saw (\d+)', str(exc))
+        if fields:
+            header, line, row = fields.groups()
+            msg = (
+                f'{filename}: line {line} has {row} columns but the header has'
+                + f' {header}. Check the file is a metadata.csv from a current'
+                + ' download, and that no values were split into extra columns'
+            )
+        else:
+            msg = f'{filename} is not a valid CSV file'
+        errors.append(msg)
+        return errors
     except UnicodeDecodeError:
         try:
             df = pd.read_excel(filename)
@@ -342,7 +475,6 @@ def load_tags_from_file(filename: str, target: Target, user: User | None = None)
             return errors
 
     tag_cols = get_tag_cols(df.columns)
-    tagnames = {strip_catname(k)[1]: strip_catname(k)[0] for k in tag_cols}
 
     logger.debug('tag_cols :%s', tag_cols)
 
@@ -365,7 +497,7 @@ def load_tags_from_file(filename: str, target: Target, user: User | None = None)
     try:
         with transaction.atomic():
             tags = SiteObservationTag.objects.filter(
-                category__category__in=TAG_CATEGORIES,
+                template__category__category__in=TAG_CATEGORIES,
                 target=target,
             )
 
@@ -378,9 +510,12 @@ def load_tags_from_file(filename: str, target: Target, user: User | None = None)
             # fmt: on
 
             alias_update = []
-            for upload_name, alias in tag_aliases:
+            for category, upload_name, alias in tag_aliases:
                 try:
-                    tag = tags.get(upload_name=upload_name)
+                    tag = tags.get(
+                        template__category__category=category,
+                        upload_name=upload_name,
+                    )
                 except SiteObservationTag.DoesNotExist:
                     msg = f"Unknown tag '{upload_name}'"
                     logger.error(msg)
@@ -498,68 +633,7 @@ def load_tags_from_file(filename: str, target: Target, user: User | None = None)
             # bulk_update bypasses post_save signals, so clear page cache here.
             caches[settings.CACHE_MIDDLEWARE_ALIAS].clear()
 
-            cats = TagCategory.objects.filter(category__in=CURATED_TAG_CATEGORIES)
-            curated_tags = SiteObservationTag.objects.filter(
-                category__in=cats,
-                target=target,
-            )
-
-            curated_db = set(curated_tags.values_list('tag', flat=True))
-            curated_df = set(tagnames.keys())
-            curated_delete = curated_db.difference(curated_df)
-
-            # delete those missing from the uploaded file
-            curated_tags.filter(tag__in=curated_delete).delete()
-
-            # create or update new tags from file
-            for tc in tag_cols:
-                category_name, tagname = strip_catname(tc)
-                so_group = SiteObservationGroup(target=target)
-                logger.debug('so group instance: %s', so_group)
-                so_group.save()
-
-                # category_name = tagnames[tc]
-                if not category_name:
-                    # category not given in tagname, raise error, notify user
-                    msg = f'Category name not given for tag {tc}'
-                    logger.error(msg)
-                    errors.append(msg)
-                    continue
-
-                try:
-                    cat = cats.get(category=category_name)
-                except TagCategory.DoesNotExist:
-                    msg = f"Unknown category name '{category_name}'"
-                    logger.error(msg)
-                    errors.append(msg)
-                    continue
-
-                try:
-                    so_tag = curated_tags.get(tag=tagname)
-                except SiteObservationTag.DoesNotExist:
-                    so_tag = SiteObservationTag(
-                        tag=tagname,
-                        tag_prefix='',
-                        upload_name=tagname,
-                        category=cat,
-                        target=target,
-                        mol_group=so_group,
-                        short_tag=tagname,
-                    )
-                    logger.debug('so tag instance: %s', so_tag)
-                    so_tag.save()
-
-                so_from_db = set(so_tag.site_observations.values_list('pk', flat=True))
-
-                site_observations = qs.filter(
-                    longcode__in=df.loc[df[tc] == True]['Long code']
-                )
-
-                # compare observations from file and db, update only if different
-                so_from_df = set(site_observations.values_list('pk', flat=True))
-                if so_from_db != so_from_df:
-                    so_group.site_observation.add(*site_observations)
-                    so_tag.site_observations.add(*site_observations)
+            errors.extend(sync_curated_tags(df, tag_cols, qs, target, user))
 
             # tags done, read quality as well
             qual_column = 'Main status'
@@ -671,10 +745,316 @@ def get_ann_tag(input_str: str) -> str:
     return hashlib.md5(input_str.encode()).hexdigest()
 
 
+def parse_design_tag_value(value: Any) -> list[str]:
+    """Normalise a design tag property to a list of lower case values.
+
+    SDF properties are strings, lists are expected comma separated
+    ('scaffold, cycle01'). Brackets and quotes ("['scaffold']") are
+    tolerated.
+    """
+    if value is None:
+        return []
+    items = value if isinstance(value, (list, tuple)) else str(value).split(',')
+    result = []
+    for item in items:
+        item = str(item).strip().strip('[]').strip().strip('\'"').strip().lower()
+        if item:
+            result.append(item)
+    return result
+
+
+def match_design_tags(props: dict[str, Any]) -> tuple[list[tuple[str, str]], list[str]]:
+    """Match design tag properties against DESIGN_TAG_RULES.
+
+    Returns the (category, tag name) pairs to assign and messages about
+    unrecognised values.
+    """
+    tags = []
+    unknown = []
+    for field, value in props.items():
+        try:
+            category, rules = DESIGN_TAG_RULES[field]
+        except KeyError:
+            continue
+        for item in parse_design_tag_value(value):
+            try:
+                tags.append((category, rules[item]))
+            except KeyError:
+                unknown.append(f"Unknown value '{item}' in {field}, not tagged")
+    return tags, unknown
+
+
+def is_hit_observation(site_observation: SiteObservation) -> bool:
+    """Experimental observations are hits, computed ones designs."""
+    return site_observation.experiment_id is not None  # type: ignore[attr-defined]
+
+
+def check_observation_groups(
+    so_tag: SiteObservationTag, site_observations
+) -> list[str]:
+    """Hit tags can only go on hits and design tags on designs.
+
+    Returns a list of error messages, empty if all is fine.
+    """
+    category = so_tag.tag_category
+    return [
+        f"Tag '{so_tag.tag}' ({side(category.is_hit)} tag) cannot be applied to"
+        + f" {side(is_hit_observation(so))} observation"
+        + f" '{so.longcode or so.virtual_name}'"
+        for so in site_observations
+        if is_hit_observation(so) != category.is_hit
+    ]
+
+
+def is_appliable(template: TagTemplate) -> bool:
+    """Users apply the ontology templates to observations, the tag is
+    made from the template.
+    """
+    return (
+        not template.extendable and template.category.category not in CLOSED_CATEGORIES
+    )
+
+
+def new_template_tag(target: Target, template: TagTemplate) -> SiteObservationTag:
+    """Unsaved tag made from an ontology template, the template's
+    fields are copied.
+    """
+    return SiteObservationTag(
+        target=target,
+        template=template,
+        tag=template.name,
+        upload_name=template.name,
+        short_tag=template.name,
+        tag_prefix='',
+        help_text=template.description,
+        colour=template.colour,
+        discourse_url=template.discourse_url,
+    )
+
+
+def template_tag(target: Target, template: TagTemplate) -> SiteObservationTag:
+    """The target's tag made from an ontology template, created on first
+    use. Named after the template, so there's one per target.
+    """
+    try:
+        return SiteObservationTag.objects.get(
+            target=target, template=template, upload_name=template.name
+        )
+    except SiteObservationTag.DoesNotExist:
+        so_tag = new_template_tag(target, template)
+        so_tag.save()
+        return so_tag
+
+
+def get_template_tag(target: Target, category: str, name: str) -> SiteObservationTag:
+    template = TagTemplate.objects.get(category__category=category, name=name)
+    return template_tag(target, template)
+
+
+def curated_tags(target: Target) -> QuerySet[SiteObservationTag]:
+    """Tags written to and read from metadata.csv: everything except
+    the automatic XCA and 'All' tags.
+    """
+    return (
+        SiteObservationTag.objects.filter(target=target)
+        .exclude(template__category__category__in=(*TAG_CATEGORIES, *ALL_CATEGORIES))
+        .select_related('template__category')
+        .order_by(
+            '-template__category__is_hit',
+            'template__category__category',
+            'tag',
+            'upload_name',
+        )
+    )
+
+
+def extendable_template(category: TagCategory) -> TagTemplate | None:
+    """The template users create tags from in the category, None if they
+    can't (anything but Site and User defined).
+    """
+    return TagTemplate.objects.filter(category=category, extendable=True).first()
+
+
+# Fields an extendable tag passes on to its copies
+COPIED_FIELDS = (
+    'tag',
+    'short_tag',
+    'tag_prefix',
+    'colour',
+    'discourse_url',
+    'help_text',
+    'additional_info',
+    'hidden',
+    'site_definition',
+)
+
+
+def free_upload_name(target: Target, template: TagTemplate, name: str) -> str:
+    """The name, or the first free 'name (2)', 'name (3)'... among the
+    target's tags from the template.
+    """
+    taken = set(
+        SiteObservationTag.objects.filter(
+            target=target,
+            template=template,
+            upload_name__startswith=name,
+        ).values_list('upload_name', flat=True)
+    )
+    candidate, n = name, 1
+    while candidate in taken:
+        n += 1
+        candidate = f'{name} ({n})'
+    return candidate
+
+
+def copy_tag(so_tag: SiteObservationTag, user: User | None) -> SiteObservationTag:
+    """Unsaved copy of an extendable (Site, User defined) tag, to be
+    applied to a new set of observations.
+
+    The copy shares the template and the name, upload_name keeps it
+    apart. Observations are not copied.
+    """
+    assert so_tag.template.extendable, f'{so_tag!r} is not extendable'
+    return SiteObservationTag(
+        template=so_tag.template,
+        target=so_tag.target,
+        user=user,
+        upload_name=free_upload_name(so_tag.target, so_tag.template, so_tag.tag),
+        **{field: copy.deepcopy(getattr(so_tag, field)) for field in COPIED_FIELDS},
+    )
+
+
+def restore_site_tag(
+    target: Target, template: TagTemplate, upload_name: str, user: User | None
+) -> SiteObservationTag:
+    """Recreate a Site tag missing from the target, as a copy of a Site
+    tag of the same name (the original or one of its copies, they share
+    the name and the definition).
+
+    Returns the saved tag. Raises ValueError when there's no such tag or
+    the same named ones are defined differently.
+    """
+    # a copy goes by 'Pocket (2)', its name is 'Pocket'
+    name = re.sub(r' \(\d+\)$', '', upload_name)
+    sources = SiteObservationTag.objects.filter(target=target, template=template)
+    sources = sources.filter(tag=upload_name) or sources.filter(tag=name)
+    if not sources:
+        raise ValueError(
+            f"Unknown tag '[Site] {upload_name}', a Site tag can only be"
+            + " restored from metadata as a copy of one with the same name"
+        )
+    source = sources[0]
+    if any(k.site_definition != source.site_definition for k in sources):
+        raise ValueError(
+            f"Site tags named '{source.tag}' have different site definitions,"
+            + f" can't tell which one '[Site] {upload_name}' was"
+        )
+    so_tag = copy_tag(source, user)
+    so_tag.upload_name = upload_name
+    so_tag.save()
+    return so_tag
+
+
+def sync_curated_tags(df, tag_cols, qs, target, user) -> list[str]:
+    """Make the target's curated tags match the metadata.csv file.
+
+    A ticked ontology tag the target doesn't have yet is created from
+    its template. User defined tags are created if missing and deleted
+    if missing from the file. A missing Site tag is restored as a copy
+    of one with the same name (restore_site_tag), any other unknown tag
+    is an error. Tag membership is synced for the observations present in the file
+    only.
+    """
+    errors: list[str] = []
+
+    seen = set()
+    for column in tag_cols:
+        category, tagname, error = resolve_tag_column(column)
+        if error:
+            logger.error(error)
+            errors.append(error)
+            continue
+        assert category
+
+        # as in tag_column_label: extendable tags go by upload_name, the
+        # rest by their name
+        so_tags = SiteObservationTag.objects.filter(
+            Q(template__extendable=True, upload_name=tagname)
+            | Q(template__extendable=False, tag=tagname),
+            target=target,
+            template__category=category,
+        )
+
+        tagged = qs.filter(longcode__in=df.loc[df[column] == True]['Long code'])
+        untagged = qs.filter(longcode__in=df.loc[df[column] == False]['Long code'])
+
+        try:
+            so_tag = so_tags.get()
+        except SiteObservationTag.DoesNotExist:
+            ontology = TagTemplate.objects.filter(
+                category=category, name=tagname
+            ).first()
+            # User defined tags are created by name alone, Site tags
+            # need a definition, taken from one with the same name
+            template = extendable_template(category)
+            if ontology is not None and is_appliable(ontology):
+                if not tagged.exists():
+                    # not applied, no need for the target's tag
+                    continue
+                so_tag = template_tag(target, ontology)
+            elif template is not None and template.is_site:
+                try:
+                    so_tag = restore_site_tag(target, template, tagname, user)
+                except ValueError as exc:
+                    logger.error(exc)
+                    errors.append(str(exc))
+                    continue
+            elif template is None:
+                msg = f"Unknown tag '{column}', it cannot be created from metadata"
+                logger.error(msg)
+                errors.append(msg)
+                continue
+            else:
+                so_group = SiteObservationGroup(target=target)
+                so_group.save()
+                so_tag = SiteObservationTag(
+                    tag=tagname,
+                    tag_prefix='',
+                    upload_name=tagname,
+                    template=template,
+                    target=target,
+                    user=user,
+                    mol_group=so_group,
+                    short_tag=tagname,
+                )
+                logger.debug('so tag instance: %s', so_tag)
+                so_tag.save()
+
+        seen.add(so_tag.pk)
+
+        group_errors = check_observation_groups(so_tag, tagged)
+        if group_errors:
+            errors.extend(group_errors)
+            continue
+
+        so_tag.site_observations.add(*tagged)
+        so_tag.site_observations.remove(*untagged)
+        if so_tag.mol_group:
+            so_tag.mol_group.site_observation.add(*tagged)
+            so_tag.mol_group.site_observation.remove(*untagged)
+
+    # user tags missing from the file are deleted
+    for so_tag in curated_tags(target).exclude(pk__in=seen):
+        if so_tag.template.extendable and not so_tag.is_site:
+            logger.debug('deleting tag %s', so_tag)
+            so_tag.delete()
+
+    return errors
+
+
 class TagManager:
-    def __init__(self, target, meta_category: str = ''):
+    def __init__(self, target):
         self.target = target
-        self.meta_category = meta_category
 
     def add_tags_to_canon_sites(self, qs: QuerySet[CanonSite]):
         cat = TagCategory.objects.get(category="CanonSites")
@@ -880,6 +1260,56 @@ class TagManager:
             clean_ids=False,
         )
 
+        self.tag_all(site_observations)
+
+    def tag_all(self, site_observations: QuerySet[SiteObservation]) -> None:
+        """Tag observations with the 'All' tag of their side."""
+        for hit, observations in (
+            (True, site_observations.filter(experiment__isnull=False)),
+            (False, site_observations.filter(experiment__isnull=True)),
+        ):
+            if not observations.exists():
+                continue
+            template = TagTemplate.objects.get(
+                category__category__in=ALL_CATEGORIES, category__is_hit=hit
+            )
+            so_tag = template_tag(self.target, template)
+            so_tag.site_observations.add(*observations)
+
+    def tag_new_designs(
+        self,
+        site_observations: QuerySet[SiteObservation],
+        design_props: dict[int, dict[str, Any]],
+    ) -> list[str]:
+        """Tag the designs of a computed set upload.
+
+        Only design tags: 'All' and the ones from the upload properties.
+        The XCA and upload tags tag_new_site_observations creates are hit
+        tags. Returns warnings, see tag_designs.
+        """
+        self.tag_all(site_observations)
+        return self.tag_designs(design_props)
+
+    def tag_designs(self, design_props: dict[int, dict[str, Any]]) -> list[str]:
+        """Assign ontology design tags from computed set upload properties.
+
+        design_props maps observation pk to its DESIGN_TAG_FIELDS
+        values. Returns warnings about values not in DESIGN_TAG_RULES.
+        """
+        warnings: list[str] = []
+        tagged: dict[tuple[str, str], list[int]] = {}
+        for so_pk, props in design_props.items():
+            tags, unknown = match_design_tags(props)
+            warnings.extend(unknown)
+            for key in tags:
+                tagged.setdefault(key, []).append(so_pk)
+
+        for (category, name), so_pks in tagged.items():
+            so_tag = get_template_tag(self.target, category, name)
+            so_tag.site_observations.add(*so_pks)
+
+        return sorted(set(warnings))
+
     # def tag_virtual_observations(self, site_observations: QuerySet[SiteObservation]):
     #     logger.debug('incoming virtual observations for tagging: %s, %s', site_observations.count(), site_observations)
     #     cs_qs = CanonSite.objects.filter(
@@ -915,12 +1345,20 @@ class TagManager:
         tag: str,
         prefix: str,
         category: TagCategory,
-        site_observations: list,
+        site_observations: QuerySet[SiteObservation],
         hidden: bool = False,
         short_tag: str | None = None,
         clean_ids: bool = True,
     ) -> None:
-        """Tag observations directly with the given tag."""
+        """Tag observations directly with the given tag.
+
+        Only the observations of the category's side are tagged: the
+        XCA querysets collect everything in a site or crystalform,
+        designs included.
+        """
+        site_observations = site_observations.filter(
+            experiment__isnull=not category.is_hit
+        )
         try:
             # memo to self: description is set to tag, but there's
             # no fk to tag, instead, tag has a fk to
@@ -953,9 +1391,11 @@ class TagManager:
             name = clean_object_id(name)
             short_name = clean_object_id(short_name)
 
+        # upload names are unique per template, not per target
+        template = TagTemplate.for_category(category)
         try:
             so_tag = SiteObservationTag.objects.get(
-                upload_name=name, target=self.target
+                upload_name=name, target=self.target, template=template
             )
             # Tag already exists
             # Apart from the new mol_group and molecules, we shouldn't be
@@ -966,12 +1406,11 @@ class TagManager:
                 tag=tag,
                 tag_prefix=prefix,
                 upload_name=name,
-                category=category,
+                template=template,
                 target=self.target,
                 mol_group=so_group,
                 hidden=hidden,
                 short_tag=short_name,
-                meta_category=self.meta_category,
             )
 
         so_tag.save()

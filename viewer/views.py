@@ -30,6 +30,7 @@ from django.views.decorators.vary import vary_on_headers
 from python_ipware import IpWare
 from rest_framework import generics, mixins, permissions, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.negotiation import DefaultContentNegotiation
 from rest_framework.parsers import BaseParser, FormParser, JSONParser, MultiPartParser
 from rest_framework.renderers import JSONRenderer
@@ -1298,7 +1299,7 @@ class DictToCSVView(viewsets.ViewSet):
 
 # Classes Relating to Tags
 class TagCategoryView(viewsets.ReadOnlyModelViewSet):
-    """Set up and retrieve information about tag categories (api/tag_category)."""
+    """Tag categories (api/tag_category), read only."""
 
     queryset = models.TagCategory.objects.all()
     serializer_class = serializers.TagCategorySerializer
@@ -1311,19 +1312,20 @@ class SiteObservationTagView(
     mixins.DestroyModelMixin,
     ISPyBSafeQuerySet,
 ):
-    """Set up/retrieve information about tags relating to Molecules (api/molecule_tag)"""
+    """Tags of site observations (api/siteobservation_tag). A new tag is
+    made from an ontology template or from one of the target's Site and
+    User defined tags, which curators create in api/target-specific-tags.
+    """
 
-    queryset = models.SiteObservationTag.objects.all()
+    queryset = models.SiteObservationTag.objects.select_related(
+        'template__category'
+    ).prefetch_related('site_observations')
+    # Tagging is curation: creating and changing tags, their observations
+    # included, takes the rights to upload data to the target (project
+    # membership, not checked when AUTHENTICATE_UPLOAD is off)
     filter_permissions = "target__project"
     serializer_class = serializers.SiteObservationTagSerializer
-    filterset_fields = (
-        'id',
-        'tag',
-        'category',
-        'target',
-        'site_observations',
-        'mol_group',
-    )
+    filterset_class = filters.SiteObservationTagFilter
 
     @method_decorator(
         cache_page(
@@ -1348,16 +1350,91 @@ class SiteObservationTagView(
         return super().retrieve(request, *args, **kwargs)
 
     def perform_create(self, serializer):
+        authorise_target_write(
+            self.request, serializer.validated_data['new_tag'].target
+        )
         super().perform_create(serializer)
         clear_view_cache("tag")
 
     def perform_update(self, serializer):
+        authorise_target_write(self.request, serializer.instance.target)
         super().perform_update(serializer)
         clear_view_cache("tag")
 
     def perform_destroy(self, instance):
+        if instance.is_locked:
+            raise PermissionDenied(
+                detail="Only Site and User defined tags can be deleted"
+            )
+        authorise_target_write(self.request, instance.target)
         super().perform_destroy(instance)
         clear_view_cache("tag")
+
+    def _change_observations(self, request, add: bool):
+        so_tag = self.get_object()
+        authorise_target_write(request, so_tag.target)
+        payload = serializers.TagObservationsSerializer(data=request.data)
+        payload.is_valid(raise_exception=True)
+        site_observations = payload.validated_data['site_observations']
+
+        if add:
+            # same checks as when setting the full list
+            serializers.SiteObservationTagSerializer(
+                instance=so_tag, context=self.get_serializer_context()
+            ).validate_observations(so_tag.target, so_tag, site_observations)
+            so_tag.site_observations.add(*site_observations)
+        else:
+            so_tag.site_observations.remove(*site_observations)
+
+        clear_view_cache("tag")
+        so_tag = self.get_queryset().get(pk=so_tag.pk)
+        return Response(self.get_serializer(so_tag).data)
+
+    @action(detail=True, methods=['post'])
+    def add_observations(self, request, **_kwargs):
+        """Add observations to the tag (api/siteobservation_tag/<id>/add_observations)"""
+        return self._change_observations(request, add=True)
+
+    @action(detail=True, methods=['post'])
+    def remove_observations(self, request, **_kwargs):
+        """Remove observations from the tag (api/siteobservation_tag/<id>/remove_observations)"""
+        return self._change_observations(request, add=False)
+
+
+class TargetSpecificTagView(mixins.CreateModelMixin, viewsets.ReadOnlyModelViewSet):
+    """Templates curators create a target's Site and User defined tags
+    from (api/target-specific-tags), the extendable ones. Those tags are
+    then the templates of the target's own tags of the kind
+    (template "tag:<id>" in api/siteobservation_tag). Creating one takes the rights
+    to upload data to the target.
+    """
+
+    queryset = models.TagTemplate.objects.filter(extendable=True).select_related(
+        'category'
+    )
+    filterset_class = filters.TagTemplateFilter
+
+    def get_serializer_class(self):
+        if self.action == 'create':
+            return serializers.TargetSpecificTagSerializer
+        return serializers.TagTemplateSerializer
+
+    def perform_create(self, serializer):
+        # upload rights are checked by the serializer
+        super().perform_create(serializer)
+        clear_view_cache("tag")
+
+
+class TagTemplateView(viewsets.ReadOnlyModelViewSet):
+    """Target independent tag templates (api/tag_template). Curators create
+    tags from the extendable ones (?extendable=true, in
+    api/target-specific-tags), users from the ontology ones
+    (api/siteobservation_tag).
+    """
+
+    queryset = models.TagTemplate.objects.select_related('category')
+    serializer_class = serializers.TagTemplateSerializer
+    filterset_class = filters.TagTemplateFilter
 
 
 class PoseView(
@@ -1406,20 +1483,6 @@ class PoseView(
     def perform_destroy(self, instance):
         super().perform_destroy(instance)
         clear_view_cache("pose")
-
-
-class SessionProjectTagView(
-    mixins.UpdateModelMixin,
-    mixins.CreateModelMixin,
-    mixins.DestroyModelMixin,
-    ISPyBSafeQuerySet,
-):
-    """Set up/retrieve information about tags relating to Session Projects."""
-
-    queryset = models.SessionProjectTag.objects.all()
-    filter_permissions = "target__project"
-    serializer_class = serializers.SessionProjectTagSerializer
-    filterset_fields = ('id', 'tag', 'category', 'target', 'session_projects')
 
 
 class DownloadStructuresView(

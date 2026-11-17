@@ -104,7 +104,7 @@ def test_validate_aliases_accepts_consistent_pairs():
     result, errors = validate_aliases(df)
 
     assert errors == []
-    assert ("up1", "alias1") in result
+    assert ("ConformerSites", "up1", "alias1") in result
 
 
 def test_validate_aliases_flags_inconsistent_alias():
@@ -133,3 +133,28 @@ def test_load_tags_from_file_rejects_non_csv_xlsx(make_project, make_target, tmp
     errors = load_tags_from_file(str(bad_file), target)
 
     assert errors == [f"{bad_file} is not a valid CSV or XLSX file"]
+
+
+@pytest.mark.django_db
+def test_load_tags_from_file_rejects_malformed_csv(make_project, make_target, tmp_path):
+    """A row longer than the header is an error message, not a crash."""
+    target = make_target(make_project("proposal-tags"))
+    bad_file = tmp_path / "metadata.csv"
+    bad_file.write_text('"Code","Long code"\n"a","b"\n"c","d","e"\n')
+
+    errors = load_tags_from_file(str(bad_file), target)
+
+    assert errors == [
+        f"{bad_file}: line 3 has 3 columns but the header has 2. Check the"
+        + " file is a metadata.csv from a current download, and that no values"
+        + " were split into extra columns"
+    ]
+
+
+@pytest.mark.django_db
+def test_load_tags_from_file_rejects_empty_csv(make_project, make_target, tmp_path):
+    target = make_target(make_project("proposal-tags"))
+    empty = tmp_path / "metadata.csv"
+    empty.write_text("")
+
+    assert load_tags_from_file(str(empty), target) == [f"{empty} is empty"]

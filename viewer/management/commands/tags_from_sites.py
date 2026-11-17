@@ -7,7 +7,13 @@ from django.utils import timezone
 # from scoring.models import MolGroup
 from scoring.models import SiteObservationGroup
 from viewer.cache import clear_all_view_caches
-from viewer.models import SiteObservation, SiteObservationTag, TagCategory, Target
+from viewer.models import (
+    SiteObservation,
+    SiteObservationTag,
+    TagCategory,
+    TagTemplate,
+    Target,
+)
 
 
 class Command(BaseCommand):
@@ -119,7 +125,9 @@ class Command(BaseCommand):
             if update:
                 mol_tag = SiteObservationTag()
                 mol_tag.tag = tag_name
-                mol_tag.category = TagCategory.objects.get(category='Sites')
+                mol_tag.template = TagTemplate.for_category(
+                    TagCategory.objects.get(category='Sites')
+                )
                 mol_tag.target = target[0]
                 mol_tag.mol_group = mol_group
                 mol_tag.save()

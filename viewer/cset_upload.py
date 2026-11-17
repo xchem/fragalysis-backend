@@ -21,7 +21,6 @@ from django.core.files.storage import default_storage
 from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
 from django.db.models import F
-from django.utils import timezone
 from openpyxl.utils import get_column_letter
 from rdkit import Chem
 
@@ -46,7 +45,7 @@ from viewer.utils import (
 )
 
 from .sdf_check import add_warning
-from .tags import TagManager
+from .tags import DESIGN_TAG_FIELDS, TagManager
 from .target_loader import assign_observation_quality_status
 
 logger = logging.getLogger(__name__)
@@ -243,6 +242,10 @@ class MolOps:
         }
 
         self.result_properties = {}
+
+        # ontology design tag properties by observation pk, applied
+        # once all the molecules are processed
+        self.design_props: dict[int, dict[str, Any]] = {}
 
         # Media files are written here during task() and only moved
         # into MEDIA_ROOT once its transaction has committed
@@ -863,6 +866,12 @@ class MolOps:
             cpd = self.set_mol(
                 mol, target, compound_set, filename, zfile, zfile_hashvals
             )
+            # design tag properties are tags, not scores
+            design_props = {
+                k: other_props.pop(k) for k in DESIGN_TAG_FIELDS if k in other_props
+            }
+            if design_props:
+                self.design_props[cpd.pk] = design_props
             self.set_props(cpd, other_props, score_descriptions, compound_set)
 
             return cpd.pk
@@ -899,6 +908,7 @@ class MolOps:
                 "ref_pdb",
                 "index",
                 "Name",
+                *DESIGN_TAG_FIELDS,
             ]:
                 # NB! change made during LHS RHS unification - don't
                 # create description (result property) objects here,
@@ -1043,13 +1053,15 @@ class MolOps:
                     )
                     so_ids.append(so_pk)
 
-                tagger = TagManager(computed_set.target, meta_category='rhs')
+                tagger = TagManager(computed_set.target)
                 so_qs = SiteObservation.objects.filter(pk__in=so_ids)
-                datestr = timezone.now().date().strftime('%Y-%m-%d')
-                tagger.tag_new_site_observations(
-                    site_observations=so_qs,
-                    new_observation_tag=f"{computed_set.name} {datestr}",
-                )
+                for msg in tagger.tag_new_designs(so_qs, self.design_props):
+                    self.messages = add_warning(
+                        molecule_name="",
+                        field="design tags",
+                        warning_string=msg,
+                        validate_dict=self.messages,
+                    )
 
             # committed, so the files can go into place
             self._publish_staged_files()

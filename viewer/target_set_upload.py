@@ -40,6 +40,7 @@ from viewer.models import (
     SiteObservation,
     SiteObservationTag,
     TagCategory,
+    TagTemplate,
     Target,
 )
 
@@ -652,7 +653,9 @@ def specifc_site(rd_mols, site_observations, target, site_description=None):
         site_obvs_tag = SiteObservationTag()
         site_obvs_tag.tag = site_description
         site_obvs_tag.upload_name = site_description
-        site_obvs_tag.category = TagCategory.objects.get(category='Sites')
+        site_obvs_tag.template = TagTemplate.for_category(
+            TagCategory.objects.get(category='Sites')
+        )
         site_obvs_tag.target = target
         site_obvs_tag.mol_group = site_obvs_group
         site_obvs_tag.save()

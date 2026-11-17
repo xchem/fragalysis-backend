@@ -13,23 +13,7 @@ import pytest
 from rdkit import Chem
 
 from viewer.cset_upload import MolOps, blank_mol_vals
-from viewer.models import (
-    ComputedSet,
-    Experiment,
-    ExperimentUpload,
-    SiteObservation,
-    TagCategory,
-)
-
-# the categories TagManager.tag_new_site_observations looks up
-TAG_CATEGORIES = (
-    "Other",
-    "CanonSites",
-    "ConformerSites",
-    "Quatassemblies",
-    "Crystalforms",
-    "CrystalformSites",
-)
+from viewer.models import ComputedSet, Experiment, ExperimentUpload, SiteObservation
 
 # ref_mols always resolves to this one, so only ref_pdb varies
 INSPIRATION = "x0009a"
@@ -53,8 +37,6 @@ def ref_target(settings, tmp_path, user, make_project, make_target):
 
     project = make_project("proposal", members=[user])
     target = make_target(project, title="RefPdb")
-    for category in TAG_CATEGORIES:
-        TagCategory.objects.get_or_create(category=category)
     target.zip_archive = "RefPdb_proposal"
     target.save()
 

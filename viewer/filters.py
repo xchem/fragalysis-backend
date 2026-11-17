@@ -18,8 +18,10 @@ from viewer.models import (
     Result,
     SiteObservation,
     SiteObservationQualityStatus,
+    SiteObservationTag,
     Snapshot,
     SnapshotScreenshot,
+    TagTemplate,
     Target,
     XtalformSite,
 )
@@ -289,4 +291,32 @@ class ActivityResultFilter(filters.FilterSet):
             "result_property__unit",
             "compound",
             "site_observation",
+        )
+
+
+class TagTemplateFilter(filters.FilterSet):
+    is_hit = django_filters.BooleanFilter(field_name="category__is_hit")
+
+    class Meta:
+        model = TagTemplate
+        fields = ("id", "name", "category", "is_hit", "extendable")
+
+
+class SiteObservationTagFilter(filters.FilterSet):
+    """Category and side (is_hit) come from the template."""
+
+    category = django_filters.NumberFilter(field_name="template__category")
+    is_hit = django_filters.BooleanFilter(field_name="template__category__is_hit")
+
+    class Meta:
+        model = SiteObservationTag
+        fields = (
+            "id",
+            "tag",
+            "category",
+            "is_hit",
+            "target",
+            "site_observations",
+            "mol_group",
+            "template",
         )
