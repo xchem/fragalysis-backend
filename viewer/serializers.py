@@ -66,7 +66,16 @@ class ValidateProjectMixin:
         # then the data is clearly expected to contain the Project object itself.
 
         base_object_key, project_path = view.filter_permissions.split('__', 1)
-        base_start_obj = data[base_object_key]
+        # A partial update (PATCH) need not resend the base object,
+        # so fall back to the one on the instance being updated.
+        if base_object_key in data:
+            base_start_obj = data[base_object_key]
+        else:
+            base_start_obj = getattr(self.instance, base_object_key, None)  # type: ignore [attr-defined]
+            if base_start_obj is None:
+                raise serializers.ValidationError(
+                    {base_object_key: "This field is required."}
+                )
         # Assume we're using the base object,
         # but swap it out of there's a project path.
         project_obj = base_start_obj
@@ -91,8 +100,12 @@ class ValidateProjectMixin:
                 )
                 raise serializers.ValidationError(msg) from exc
         assert project_obj
-        # Now get the proposals from the Project(s)...
-        object_proposals = project_obj.values_list('title', flat=True)
+        # Now get the proposals from the Project(s). The path ends either
+        # in a ForeignKey (a single Project) or in a many-to-many manager.
+        if isinstance(project_obj, models.Project):
+            object_proposals = [project_obj.title]
+        else:
+            object_proposals = list(project_obj.values_list('title', flat=True))
         if not object_proposals:
             raise PermissionDenied(
                 detail="Authority cannot be granted - the object is not a part of any Project"
