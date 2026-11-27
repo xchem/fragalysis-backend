@@ -119,11 +119,6 @@ class Migration(migrations.Migration):
                 to="viewer.tagtemplate",
             ),
         ),
-        migrations.AddField(
-            model_name="siteobservationtag",
-            name="site_definition",
-            field=models.JSONField(blank=True, null=True),
-        ),
         # names were unique per target, now per target and template:
         # ontology tags repeat names across categories
         migrations.AlterUniqueTogether(

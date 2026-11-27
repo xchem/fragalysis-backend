@@ -4,8 +4,8 @@ Every tag has a target independent ``TagTemplate``, its category comes
 from there. The ontology templates are seeded by migration 0177; a
 target's tag is made from one (fields copied) when it's first used
 there. Other categories have one template, named after the category,
-that their tags share. Those of Site and User defined are extendable:
-curators create tags from them, and users new tags from those.
+that their tags share. The User defined ones are extendable: users
+create named tags from them.
 """
 # pylint: disable=redefined-outer-name,unused-argument
 from datetime import datetime, timezone
@@ -45,7 +45,6 @@ from viewer.tags import (
 )
 
 TAG_URL = "/api/siteobservation_tag/"
-SPECIFIC_URL = "/api/target-specific-tags/"
 
 # the ontology templates users apply ('All' is automatic)
 APPLIABLE = TagTemplate.objects.filter(extendable=False).exclude(
@@ -96,20 +95,6 @@ def _tag(target, category, name) -> SiteObservationTag:
     return get_template_tag(target, category, name)
 
 
-def _from_tag(client, tag_id, site_observations=()):
-    """POST a new tag made from a Site or User defined tag."""
-    so_tag = SiteObservationTag.objects.get(pk=tag_id)
-    return client.post(
-        TAG_URL,
-        {
-            "target": so_tag.target_id,
-            "template": f"tag:{tag_id}",
-            "site_observations": list(site_observations),
-        },
-        format="json",
-    )
-
-
 def _template(category, name) -> TagTemplate:
     return TagTemplate.objects.get(category__category=category, name=name)
 
@@ -134,9 +119,8 @@ def test_ontology_is_seeded():
     # the spec's names on both sides are made unique
     assert TagCategory.objects.get(category="All data").is_hit
     assert not TagCategory.objects.get(category="All designs").is_hit
-    site = TagCategory.objects.get(category="Site")
-    assert site.is_hit
-    assert TagTemplate.objects.get(category=site).extendable
+    # CanonSites do the job of the spec's Site category
+    assert not TagCategory.objects.filter(category="Site").exists()
     assert TagCategory.objects.get(category="User defined").is_hit
     assert not TagCategory.objects.get(category="User defined designs").is_hit
     # the unused pre-ontology 'Pose' became the design one
@@ -159,14 +143,13 @@ def test_seed_creates_preexisting_categories_and_generic_templates():
         assert category.is_hit
 
     # one template, named after the category, for every category
-    # outside the ontology. Only the Site and User defined ones are
-    # extendable
+    # outside the ontology. Only the User defined ones are extendable
     generic = TagTemplate.objects.filter(name=F("category__category"))
-    assert generic.count() == 11
+    assert generic.count() == 10
     for template in generic:
         assert TagTemplate.objects.filter(category=template.category).count() == 1
         assert template.extendable == (
-            template.name in ("Site", "User defined", "User defined designs")
+            template.name in ("User defined", "User defined designs")
         )
     # the ontology templates are all locked
     assert (
@@ -586,75 +569,110 @@ def test_add_and_remove_observations(authenticated_client, tag_target):
     assert not so_tag.site_observations.exists()
 
 
-@pytest.mark.django_db
-def test_create_user_defined_tag(authenticated_client, user, tag_target):
-    template_id = _template_id("User defined designs")
-    response = authenticated_client.post(
-        SPECIFIC_URL,
+def _create_user_tag(client, target, name="Mine", category="User defined", **fields):
+    return client.post(
+        TAG_URL,
         {
-            "tag": "My favourite designs",
-            "template": template_id,
-            "target": tag_target.pk,
-            "user": user.pk,
-            "help_text": "These are the best designs from this set",
-            "site_observations": [tag_target.design.pk],
+            "tag": name,
+            "template": _template_id(category),
+            "target": target.pk,
+            "site_observations": [],
+            **fields,
         },
         format="json",
     )
+
+
+@pytest.mark.django_db
+def test_create_user_defined_tag(authenticated_client, user, tag_target):
+    response = _create_user_tag(
+        authenticated_client,
+        tag_target,
+        "My favourite designs",
+        "User defined designs",
+        user=user.pk,
+        help_text="These are the best designs from this set",
+        site_observations=[tag_target.design.pk],
+    )
     assert response.status_code == 201, response.json()
     so_tag = SiteObservationTag.objects.get(pk=response.json()["id"])
+    assert so_tag.tag == "My favourite designs"
     assert so_tag.upload_name == "My favourite designs"
+    assert so_tag.help_text == "These are the best designs from this set"
+    assert so_tag.user == user
+    assert not so_tag.is_locked
     assert list(so_tag.site_observations.all()) == [tag_target.design]
+
+    # names are unique per target and template
+    response = _create_user_tag(
+        authenticated_client, tag_target, "My favourite designs", "User defined designs"
+    )
+    assert response.status_code == 400
+    assert "template" in response.json()
+    # the hit side is a template of its own
+    response = _create_user_tag(
+        authenticated_client, tag_target, "My favourite designs", "User defined"
+    )
+    assert response.status_code == 201, response.json()
 
     # and it can be deleted
     response = authenticated_client.delete(f"{TAG_URL}{so_tag.pk}/")
     assert response.status_code == 204
 
 
-@pytest.mark.parametrize(
-    "category",
-    [
-        "Data type",
-        # a Site tag needs its definition
-        "Site",
-        "CanonSites",
-        # pre-ontology categories are closed for new tags
-        "Other",
-        "Series",
-    ],
-)
 @pytest.mark.django_db
-def test_create_rejected_outside_user_categories(
-    authenticated_client, tag_target, category
-):
-    template_id = _template_id(category)
-    response = authenticated_client.post(
-        SPECIFIC_URL,
-        {
-            "tag": "Sneaky",
-            "template": template_id,
-            "target": tag_target.pk,
-            "site_observations": [],
-        },
-        format="json",
-    )
+def test_create_user_tag_needs_a_name(authenticated_client, tag_target):
+    response = _create_user_tag(authenticated_client, tag_target, "")
     assert response.status_code == 400
+    assert "tag" in response.json()
 
 
 @pytest.mark.django_db
 def test_create_user_tag_on_wrong_observation_kind(authenticated_client, tag_target):
-    template_id = _template_id("User defined")
-    response = authenticated_client.post(
-        SPECIFIC_URL,
-        {
-            "tag": "Hits only",
-            "template": template_id,
-            "target": tag_target.pk,
-            "site_observations": [tag_target.design.pk],
-        },
+    response = _create_user_tag(
+        authenticated_client,
+        tag_target,
+        "Hits only",
+        site_observations=[tag_target.design.pk],
+    )
+    assert response.status_code == 400
+    assert not SiteObservationTag.objects.filter(tag="Hits only").exists()
+
+
+@pytest.mark.django_db
+def test_user_tag_edit(authenticated_client, user, tag_target):
+    so_tag_id = _create_user_tag(authenticated_client, tag_target).json()["id"]
+
+    response = authenticated_client.patch(
+        f"{TAG_URL}{so_tag_id}/", {"colour": "123456"}, format="json"
+    )
+    assert response.status_code == 200, response.json()
+
+    # the name and the template are fixed at creation
+    response = authenticated_client.patch(
+        f"{TAG_URL}{so_tag_id}/", {"tag": "Renamed"}, format="json"
+    )
+    assert response.status_code == 400
+    assert "tag" in response.json()
+    response = authenticated_client.patch(
+        f"{TAG_URL}{so_tag_id}/",
+        {"template": _template_id("User defined designs")},
         format="json",
     )
     assert response.status_code == 400
+    assert "template" in response.json()
+
+    # the frontend sends the whole object back, help_text set to the tag
+    # name (saved as is)
+    data = authenticated_client.get(f"{TAG_URL}{so_tag_id}/").json()
+    data["help_text"] = data["tag"]
+    data["site_observations"] = [tag_target.hit.pk]
+    response = authenticated_client.put(f"{TAG_URL}{so_tag_id}/", data, format="json")
+    assert response.status_code == 200, response.json()
+    so_tag = SiteObservationTag.objects.get(pk=so_tag_id)
+    assert so_tag.help_text == "Mine"
+    assert so_tag.colour == "123456"
+    assert list(so_tag.site_observations.all()) == [tag_target.hit]
 
 
 def _legacy_tag(target, category="Other", name="old"):
@@ -740,139 +758,30 @@ def test_tag_template_endpoint_is_read_only(authenticated_client):
     assert response.status_code == 405
 
 
-def _create_site(client, target, name="Active Site", definition=None):
-    return client.post(
-        SPECIFIC_URL,
-        {
-            "tag": name,
-            "template": _template_id("Site"),
-            "target": target.pk,
-            "site_observations": [],
-            "site_definition": definition
-            or [
-                {"chain": "A", "residues": [101, 102, 103]},
-                {"chain": "B", "residues": [85, 86]},
-            ],
-        },
-        format="json",
-    )
-
-
-@pytest.mark.django_db
-def test_create_site_tag(authenticated_client, tag_target):
-    response = _create_site(authenticated_client, tag_target)
-    assert response.status_code == 201, response.json()
-
-    so_tag = SiteObservationTag.objects.get(pk=response.json()["id"])
-    assert so_tag.tag == "Active Site"
-    assert so_tag.upload_name == "Active Site"
-    assert so_tag.tag_category.category == "Site"
-    assert so_tag.template.name == "Site"
-    # no generated description
-    assert so_tag.help_text is None
-    assert response.json()["site_definition"][1] == {"chain": "B", "residues": [85, 86]}
-    assert not so_tag.is_locked
-
-    # names can repeat, e.g. two different active sites, the upload_name
-    # tells them apart
-    response = _create_site(
-        authenticated_client,
-        tag_target,
-        definition=[{"chain": "A", "residues": [7]}],
-    )
-    assert response.status_code == 201, response.json()
-    assert response.json()["tag"] == "Active Site"
-    assert response.json()["upload_name"] == "Active Site (2)"
-
-
-@pytest.mark.django_db
-def test_site_tag_redefine(authenticated_client, tag_target):
-    so_tag_id = _create_site(authenticated_client, tag_target).json()["id"]
-
-    response = authenticated_client.patch(
-        f"{TAG_URL}{so_tag_id}/",
-        {"site_definition": [{"chain": "C", "residues": [7]}]},
-        format="json",
-    )
-    assert response.status_code == 200, response.json()
-    so_tag = SiteObservationTag.objects.get(pk=so_tag_id)
-    assert so_tag.site_definition == [{"chain": "C", "residues": [7]}]
-
-    # names are fixed at creation, copies share them
-    response = authenticated_client.patch(
-        f"{TAG_URL}{so_tag_id}/", {"tag": "Active"}, format="json"
-    )
-    assert response.status_code == 400
-    assert "tag" in response.json()
-
-    # it stays a site with a definition
-    response = authenticated_client.patch(
-        f"{TAG_URL}{so_tag_id}/", {"site_definition": None}, format="json"
-    )
-    assert response.status_code == 400
-    template_id = _template_id("User defined")
-    response = authenticated_client.patch(
-        f"{TAG_URL}{so_tag_id}/", {"template": template_id}, format="json"
-    )
-    assert response.status_code == 400
-
-    response = authenticated_client.delete(f"{TAG_URL}{so_tag_id}/")
-    assert response.status_code == 204
-
-
-@pytest.mark.django_db
-def test_site_tag_frontend_put(authenticated_client, tag_target):
-    # the frontend sends the whole object back, help_text set to the tag
-    # name (saved as is) and without site_definition
-    so_tag_id = _create_site(authenticated_client, tag_target).json()["id"]
-    data = authenticated_client.get(f"{TAG_URL}{so_tag_id}/").json()
-    data["help_text"] = data["tag"]
-    del data["site_definition"]
-    data["site_observations"] = [tag_target.hit.pk]
-
-    response = authenticated_client.put(f"{TAG_URL}{so_tag_id}/", data, format="json")
-    assert response.status_code == 200, response.json()
-    so_tag = SiteObservationTag.objects.get(pk=so_tag_id)
-    assert so_tag.help_text == "Active Site"
-    assert so_tag.site_definition
-    assert list(so_tag.site_observations.all()) == [tag_target.hit]
-
-
-@pytest.mark.parametrize(
-    "definition",
-    [
-        [{"chain": "A"}],
-        [{"chain": "A", "residues": []}],
-        [{"chain": 1, "residues": [1]}],
-    ],
-)
-@pytest.mark.django_db
-def test_site_definition_is_validated(authenticated_client, tag_target, definition):
-    response = _create_site(authenticated_client, tag_target, definition=definition)
-    assert response.status_code == 400
-    assert "site_definition" in response.json()
-
-
-@pytest.mark.django_db
-def test_only_site_tags_have_a_definition(authenticated_client, tag_target):
-    template_id = _template_id("User defined")
-    response = authenticated_client.post(
-        SPECIFIC_URL,
-        {
-            "tag": "Mine",
-            "template": template_id,
-            "target": tag_target.pk,
-            "site_observations": [],
-            "site_definition": [{"chain": "A", "residues": [1]}],
-        },
-        format="json",
-    )
-    assert response.status_code == 400
-
-
 # --------------------------------------------------------------------------- #
 # metadata.csv
 # --------------------------------------------------------------------------- #
+
+
+@pytest.mark.django_db
+def test_user_tag_in_metadata(authenticated_client, user, tag_target):
+    hit = tag_target.hit
+    so_tag_id = _create_user_tag(authenticated_client, tag_target).json()["id"]
+    header, _, _ = get_metadata_fields(tag_target)
+    assert "[User defined] Mine" in header
+
+    df = pd.DataFrame({"Long code": [hit.longcode], "[User defined] Mine": [True]})
+    errors = sync_curated_tags(
+        df,
+        list(df.columns[1:]),
+        SiteObservation.objects.filter(pk=hit.pk),
+        tag_target,
+        user,
+    )
+    assert not errors
+    so_tag = SiteObservationTag.objects.get(target=tag_target, tag="Mine")
+    assert so_tag.pk == so_tag_id
+    assert list(so_tag.site_observations.all()) == [hit]
 
 
 @pytest.mark.django_db
@@ -987,77 +896,8 @@ def test_sync_curated_tags(user, tag_target):
 
 
 # --------------------------------------------------------------------------- #
-# Extending: applying a Site or User defined tag as a copy
+# Creating tags in the API
 # --------------------------------------------------------------------------- #
-
-
-@pytest.mark.django_db
-def test_tag_from_site_tag(authenticated_client, user, tag_target):
-    # defined early, without observations
-    source_id = _create_site(authenticated_client, tag_target).json()["id"]
-
-    response = _from_tag(authenticated_client, source_id, [tag_target.hit.pk])
-    assert response.status_code == 201, response.json()
-    data = response.json()
-    assert data["id"] != source_id
-    assert data["tag"] == "Active Site"
-    assert data["upload_name"] == "Active Site (2)"
-    assert data["site_observations"] == [tag_target.hit.pk]
-
-    source = SiteObservationTag.objects.get(pk=source_id)
-    copy = SiteObservationTag.objects.get(pk=data["id"])
-    assert copy.template == source.template
-    assert copy.site_definition == source.site_definition
-    assert copy.help_text == source.help_text
-    assert copy.user == user
-    # the source is left alone
-    assert not source.site_observations.exists()
-
-    # and the next one, from either
-    response = _from_tag(authenticated_client, copy.pk)
-    assert response.status_code == 201
-    assert response.json()["upload_name"] == "Active Site (3)"
-
-    # a copy is a tag of its own, editable and deletable
-    response = authenticated_client.delete(f"{TAG_URL}{copy.pk}/")
-    assert response.status_code == 204
-    assert SiteObservationTag.objects.filter(pk=source_id).exists()
-
-
-@pytest.mark.django_db
-def test_tag_from_user_tag(authenticated_client, tag_target):
-    template_id = _template_id("User defined designs")
-    source_id = authenticated_client.post(
-        SPECIFIC_URL,
-        {
-            "tag": "Mine",
-            "template": template_id,
-            "target": tag_target.pk,
-            "site_observations": [],
-        },
-        format="json",
-    ).json()["id"]
-
-    response = _from_tag(authenticated_client, source_id, [tag_target.design.pk])
-    assert response.status_code == 201, response.json()
-    assert response.json()["upload_name"] == "Mine (2)"
-
-    # design tag, hits are rejected and nothing is created
-    count = SiteObservationTag.objects.count()
-    response = _from_tag(authenticated_client, source_id, [tag_target.hit.pk])
-    assert response.status_code == 400
-    assert SiteObservationTag.objects.count() == count
-
-
-@pytest.mark.django_db
-def test_target_specific_tags_lists_templates(authenticated_client):
-    response = authenticated_client.get(SPECIFIC_URL)
-    assert response.status_code == 200
-    assert sorted(k["name"] for k in response.json()["results"]) == [
-        "Site",
-        "User defined",
-        "User defined designs",
-    ]
 
 
 @pytest.mark.django_db
@@ -1091,74 +931,17 @@ def test_create_tag_from_template(authenticated_client, tag_target):
     assert "site_observations" in response.json()
 
 
-@pytest.mark.parametrize(
-    "category", ["Site", "User defined", "CanonSites", "Other", "All data"]
-)
+@pytest.mark.parametrize("category", ["CanonSites", "Other", "Series", "All data"])
 @pytest.mark.django_db
 def test_create_tag_from_template_rejected(authenticated_client, tag_target, category):
-    # Site and User defined tags come from the target's tags of the kind,
-    # the loader's tags aren't made by hand
+    # the loader's and the automatic tags aren't made by hand, and the
+    # pre-ontology categories are closed for new tags
     response = authenticated_client.post(
         TAG_URL,
         {
             "target": tag_target.pk,
             "template": _template_id(category),
-            "site_observations": [],
-        },
-        format="json",
-    )
-    assert response.status_code == 400
-    assert "template" in response.json()
-
-
-@pytest.mark.django_db
-def test_create_tag_from_target_specific_tag(authenticated_client, tag_target):
-    site_id = _create_site(authenticated_client, tag_target).json()["id"]
-    site = SiteObservationTag.objects.get(pk=site_id)
-
-    # offered with the ontology templates, Site and loader templates aren't
-    response = authenticated_client.options(TAG_URL)
-    choices = {
-        k["value"]: k["display_name"]
-        for k in response.json()["actions"]["POST"]["template"]["choices"]
-    }
-    assert choices[f"tag:{site_id}"] == "Tagged Site: Active Site"
-    assert str(_template("Data type", "Fragment screen").pk) in choices
-    assert str(_template_id("Site")) not in choices
-    assert str(_template_id("CanonSites")) not in choices
-
-    response = authenticated_client.post(
-        TAG_URL,
-        {
-            "target": tag_target.pk,
-            "template": f"tag:{site_id}",
-            "site_observations": [tag_target.hit.pk],
-        },
-        format="json",
-    )
-    assert response.status_code == 201, response.json()
-    data = response.json()
-    assert data["id"] != site_id
-    assert data["tag"] == "Active Site"
-    assert data["upload_name"] == "Active Site (2)"
-    assert data["site_definition"] == site.site_definition
-    assert data["site_observations"] == [tag_target.hit.pk]
-    assert not site.site_observations.exists()
-
-    # one or the other
-    response = authenticated_client.post(
-        TAG_URL,
-        {"target": tag_target.pk, "site_observations": []},
-        format="json",
-    )
-    assert response.status_code == 400
-    # a locked tag is no template
-    locked = _tag(tag_target, "Data type", "Fragment screen")
-    response = authenticated_client.post(
-        TAG_URL,
-        {
-            "target": tag_target.pk,
-            "template": f"tag:{locked.pk}",
+            "tag": "Sneaky",
             "site_observations": [],
         },
         format="json",
@@ -1172,7 +955,7 @@ def test_create_tag_needs_membership(authenticated_client, tag_target):
     project = tag_target.project
     project.open_to_public = True
     project.save()
-    site_id = _create_site(authenticated_client, tag_target).json()["id"]
+    so_tag_id = _create_user_tag(authenticated_client, tag_target).json()["id"]
     count = SiteObservationTag.objects.count()
 
     outsider = APIClient()
@@ -1180,7 +963,7 @@ def test_create_tag_needs_membership(authenticated_client, tag_target):
     for client in (APIClient(), outsider):
         for payload in (
             {"template": _template("Data type", "Fragment screen").pk},
-            {"template": f"tag:{site_id}"},
+            {"template": _template_id("User defined"), "tag": "Theirs"},
         ):
             response = client.post(
                 TAG_URL,
@@ -1188,6 +971,8 @@ def test_create_tag_needs_membership(authenticated_client, tag_target):
                 format="json",
             )
             assert response.status_code in (401, 403)
+        response = client.delete(f"{TAG_URL}{so_tag_id}/")
+        assert response.status_code in (401, 403, 404)
     assert SiteObservationTag.objects.count() == count
 
 
@@ -1199,168 +984,15 @@ def test_tagging_open_without_upload_authentication(settings, tag_target):
     tag_target.project.open_to_public = True
     tag_target.project.save()
     client = APIClient()
-    response = _create_site(client, tag_target)
+    response = _create_user_tag(client, tag_target)
     assert response.status_code == 201, response.json()
-    site_id = response.json()["id"]
+    so_tag_id = response.json()["id"]
+    assert SiteObservationTag.objects.get(pk=so_tag_id).user is None
 
     response = client.post(
-        TAG_URL,
-        {
-            "target": tag_target.pk,
-            "template": f"tag:{site_id}",
-            "site_observations": [tag_target.hit.pk],
-        },
-        format="json",
-    )
-    assert response.status_code == 201, response.json()
-    response = client.post(
-        f"{TAG_URL}{site_id}/add_observations/",
+        f"{TAG_URL}{so_tag_id}/add_observations/",
         {"site_observations": [tag_target.hit.pk]},
         format="json",
     )
     assert response.status_code == 200, response.json()
-    assert client.delete(f"{TAG_URL}{site_id}/").status_code == 204
-
-
-@pytest.mark.django_db
-def test_target_specific_tags_need_upload_rights(
-    authenticated_client, settings, tag_target
-):
-    site_id = _create_site(authenticated_client, tag_target).json()["id"]
-    settings.AUTHENTICATE_UPLOAD = True
-    outsider = APIClient()
-    outsider.force_authenticate(User.objects.create_user("outsider"))
-
-    response = _create_site(outsider, tag_target, name="Other site")
-    assert response.status_code == 403
-    response = outsider.delete(f"{TAG_URL}{site_id}/")
-    assert response.status_code in (403, 404)
-    assert SiteObservationTag.objects.filter(target=tag_target).count() == 1
-
-
-@pytest.mark.django_db
-def test_target_specific_tags_create_from_template_only(
-    authenticated_client, tag_target
-):
-    site_id = _create_site(authenticated_client, tag_target).json()["id"]
-    # a tag isn't a template here
-    response = authenticated_client.post(
-        SPECIFIC_URL,
-        {
-            "target": tag_target.pk,
-            "template": f"tag:{site_id}",
-            "tag": "Copy",
-            "site_observations": [],
-        },
-        format="json",
-    )
-    assert response.status_code == 400
-    assert "template" in response.json()
-
-
-@pytest.mark.django_db
-def test_copies_in_metadata(authenticated_client, user, tag_target):
-    hit = tag_target.hit
-    source_id = _create_site(authenticated_client, tag_target).json()["id"]
-    copy_id = _from_tag(authenticated_client, source_id).json()["id"]
-
-    # a column each, by upload_name
-    header, _, _ = get_metadata_fields(tag_target)
-    assert "[Site] Active Site" in header
-    assert "[Site] Active Site (2)" in header
-
-    df = pd.DataFrame(
-        {
-            "Long code": [hit.longcode],
-            "[Site] Active Site": [False],
-            "[Site] Active Site (2)": [True],
-        }
-    )
-    errors = sync_curated_tags(
-        df,
-        list(df.columns[1:]),
-        SiteObservation.objects.filter(pk=hit.pk),
-        tag_target,
-        user,
-    )
-    assert not errors
-    assert not SiteObservationTag.objects.get(pk=source_id).site_observations.exists()
-    assert list(SiteObservationTag.objects.get(pk=copy_id).site_observations.all()) == [
-        hit
-    ]
-
-
-def _restore_from_file(user, tag_target, columns):
-    hit = tag_target.hit
-    df = pd.DataFrame({"Long code": [hit.longcode], **columns})
-    return sync_curated_tags(
-        df,
-        list(df.columns[1:]),
-        SiteObservation.objects.filter(pk=hit.pk),
-        tag_target,
-        user,
-    )
-
-
-@pytest.mark.django_db
-def test_deleted_site_tag_restored_from_metadata(
-    authenticated_client, user, tag_target
-):
-    source_id = _create_site(authenticated_client, tag_target).json()["id"]
-    copy_id = _from_tag(authenticated_client, source_id).json()["id"]
-    source = SiteObservationTag.objects.get(pk=source_id)
-
-    # a deleted copy comes back from the original...
-    assert authenticated_client.delete(f"{TAG_URL}{copy_id}/").status_code == 204
-    errors = _restore_from_file(
-        user,
-        tag_target,
-        {"[Site] Active Site": [False], "[Site] Active Site (2)": [True]},
-    )
-    assert not errors
-    restored = SiteObservationTag.objects.get(
-        target=tag_target, upload_name="Active Site (2)"
-    )
-    assert restored.pk != copy_id
-    assert restored.tag == "Active Site"
-    assert restored.site_definition == source.site_definition
-    assert restored.help_text == source.help_text
-    assert list(restored.site_observations.all()) == [tag_target.hit]
-
-    # ... and a deleted original from a copy
-    assert authenticated_client.delete(f"{TAG_URL}{source_id}/").status_code == 204
-    errors = _restore_from_file(
-        user,
-        tag_target,
-        {"[Site] Active Site": [True], "[Site] Active Site (2)": [True]},
-    )
-    assert not errors
-    assert (
-        SiteObservationTag.objects.get(
-            target=tag_target, upload_name="Active Site"
-        ).site_definition
-        == source.site_definition
-    )
-
-
-@pytest.mark.django_db
-def test_site_tag_not_restored_without_a_match(authenticated_client, user, tag_target):
-    # nothing with the name left
-    errors = _restore_from_file(user, tag_target, {"[Site] Gone": [True]})
-    assert errors == [
-        "Unknown tag '[Site] Gone', a Site tag can only be restored from"
-        + " metadata as a copy of one with the same name"
-    ]
-
-    # same named tags defined differently, no telling which one it was
-    source_id = _create_site(authenticated_client, tag_target).json()["id"]
-    _from_tag(authenticated_client, source_id)
-    SiteObservationTag.objects.filter(pk=source_id).update(
-        site_definition=[{"chain": "C", "residues": [1]}]
-    )
-    errors = _restore_from_file(user, tag_target, {"[Site] Active Site (3)": [True]})
-    assert errors == [
-        "Site tags named 'Active Site' have different site definitions,"
-        + " can't tell which one '[Site] Active Site (3)' was"
-    ]
-    assert not SiteObservationTag.objects.filter(upload_name="Active Site (3)").exists()
+    assert client.delete(f"{TAG_URL}{so_tag_id}/").status_code == 204

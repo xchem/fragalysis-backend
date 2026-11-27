@@ -1,4 +1,3 @@
-import copy
 import hashlib
 import logging
 import re
@@ -67,7 +66,7 @@ ALL_CATEGORIES = ('All data', 'All designs')
 
 # Categories users don't apply templates from: the automatic ones (XCA,
 # 'All', and 'Other' for the upload tag) and the legacy ones nobody adds
-# to any more. Site and User defined tags are created, not applied
+# to any more. User defined tags are created, not applied
 CLOSED_CATEGORIES = (*TAG_CATEGORIES, *ALL_CATEGORIES, 'Other', 'Series', 'Forum')
 
 
@@ -232,11 +231,9 @@ def get_tag_cols(columns):
 
 def tag_column_label(so_tag: SiteObservationTag) -> str:
     """metadata.csv column label for a curated tag, '[Data type] Fragment
-    screen'. Copies of Site and User defined tags share the name, they
-    go by their upload_name, '[Site] Pocket (2)'.
+    screen'.
     """
-    name = so_tag.upload_name if so_tag.template.extendable else so_tag.tag
-    return f'[{so_tag.tag_category.category}] {name}'
+    return f'[{so_tag.tag_category.category}] {so_tag.tag}'
 
 
 def resolve_tag_column(label: str) -> tuple[TagCategory | None, str, str | None]:
@@ -815,6 +812,37 @@ def is_appliable(template: TagTemplate) -> bool:
     )
 
 
+def new_tag_templates() -> QuerySet[TagTemplate]:
+    """Templates users create tags from: the appliable ontology ones and
+    the extendable User defined ones (as is_appliable, in a query).
+    """
+    return TagTemplate.objects.exclude(
+        extendable=False, category__category__in=CLOSED_CATEGORIES
+    )
+
+
+def new_user_tag(
+    target: Target, template: TagTemplate, name: str, user: User | None, **fields
+) -> SiteObservationTag:
+    """Unsaved User defined tag. Users name these, the name is unique per
+    target and template.
+    """
+    assert template.extendable, f'{template!r} is not extendable'
+    fields = {
+        'tag_prefix': '',
+        'short_tag': name,
+        **fields,
+    }
+    return SiteObservationTag(
+        target=target,
+        template=template,
+        tag=name,
+        upload_name=name,
+        user=user,
+        **fields,
+    )
+
+
 def new_template_tag(target: Target, template: TagTemplate) -> SiteObservationTag:
     """Unsaved tag made from an ontology template, the template's
     fields are copied.
@@ -870,89 +898,9 @@ def curated_tags(target: Target) -> QuerySet[SiteObservationTag]:
 
 def extendable_template(category: TagCategory) -> TagTemplate | None:
     """The template users create tags from in the category, None if they
-    can't (anything but Site and User defined).
+    can't (anything but User defined).
     """
     return TagTemplate.objects.filter(category=category, extendable=True).first()
-
-
-# Fields an extendable tag passes on to its copies
-COPIED_FIELDS = (
-    'tag',
-    'short_tag',
-    'tag_prefix',
-    'colour',
-    'discourse_url',
-    'help_text',
-    'additional_info',
-    'hidden',
-    'site_definition',
-)
-
-
-def free_upload_name(target: Target, template: TagTemplate, name: str) -> str:
-    """The name, or the first free 'name (2)', 'name (3)'... among the
-    target's tags from the template.
-    """
-    taken = set(
-        SiteObservationTag.objects.filter(
-            target=target,
-            template=template,
-            upload_name__startswith=name,
-        ).values_list('upload_name', flat=True)
-    )
-    candidate, n = name, 1
-    while candidate in taken:
-        n += 1
-        candidate = f'{name} ({n})'
-    return candidate
-
-
-def copy_tag(so_tag: SiteObservationTag, user: User | None) -> SiteObservationTag:
-    """Unsaved copy of an extendable (Site, User defined) tag, to be
-    applied to a new set of observations.
-
-    The copy shares the template and the name, upload_name keeps it
-    apart. Observations are not copied.
-    """
-    assert so_tag.template.extendable, f'{so_tag!r} is not extendable'
-    return SiteObservationTag(
-        template=so_tag.template,
-        target=so_tag.target,
-        user=user,
-        upload_name=free_upload_name(so_tag.target, so_tag.template, so_tag.tag),
-        **{field: copy.deepcopy(getattr(so_tag, field)) for field in COPIED_FIELDS},
-    )
-
-
-def restore_site_tag(
-    target: Target, template: TagTemplate, upload_name: str, user: User | None
-) -> SiteObservationTag:
-    """Recreate a Site tag missing from the target, as a copy of a Site
-    tag of the same name (the original or one of its copies, they share
-    the name and the definition).
-
-    Returns the saved tag. Raises ValueError when there's no such tag or
-    the same named ones are defined differently.
-    """
-    # a copy goes by 'Pocket (2)', its name is 'Pocket'
-    name = re.sub(r' \(\d+\)$', '', upload_name)
-    sources = SiteObservationTag.objects.filter(target=target, template=template)
-    sources = sources.filter(tag=upload_name) or sources.filter(tag=name)
-    if not sources:
-        raise ValueError(
-            f"Unknown tag '[Site] {upload_name}', a Site tag can only be"
-            + " restored from metadata as a copy of one with the same name"
-        )
-    source = sources[0]
-    if any(k.site_definition != source.site_definition for k in sources):
-        raise ValueError(
-            f"Site tags named '{source.tag}' have different site definitions,"
-            + f" can't tell which one '[Site] {upload_name}' was"
-        )
-    so_tag = copy_tag(source, user)
-    so_tag.upload_name = upload_name
-    so_tag.save()
-    return so_tag
 
 
 def sync_curated_tags(df, tag_cols, qs, target, user) -> list[str]:
@@ -960,9 +908,7 @@ def sync_curated_tags(df, tag_cols, qs, target, user) -> list[str]:
 
     A ticked ontology tag the target doesn't have yet is created from
     its template. User defined tags are created if missing and deleted
-    if missing from the file. A missing Site tag is restored as a copy
-    of one with the same name (restore_site_tag), any other unknown tag
-    is an error. Tag membership is synced for the observations present in the file
+    if missing from the file, any other unknown tag is an error. Tag membership is synced for the observations present in the file
     only.
     """
     errors: list[str] = []
@@ -976,11 +922,9 @@ def sync_curated_tags(df, tag_cols, qs, target, user) -> list[str]:
             continue
         assert category
 
-        # as in tag_column_label: extendable tags go by upload_name, the
-        # rest by their name
+        # columns are labelled by the tag's name (tag_column_label)
         so_tags = SiteObservationTag.objects.filter(
-            Q(template__extendable=True, upload_name=tagname)
-            | Q(template__extendable=False, tag=tagname),
+            tag=tagname,
             target=target,
             template__category=category,
         )
@@ -994,21 +938,13 @@ def sync_curated_tags(df, tag_cols, qs, target, user) -> list[str]:
             ontology = TagTemplate.objects.filter(
                 category=category, name=tagname
             ).first()
-            # User defined tags are created by name alone, Site tags
-            # need a definition, taken from one with the same name
+            # User defined tags are created by name alone
             template = extendable_template(category)
             if ontology is not None and is_appliable(ontology):
                 if not tagged.exists():
                     # not applied, no need for the target's tag
                     continue
                 so_tag = template_tag(target, ontology)
-            elif template is not None and template.is_site:
-                try:
-                    so_tag = restore_site_tag(target, template, tagname, user)
-                except ValueError as exc:
-                    logger.error(exc)
-                    errors.append(str(exc))
-                    continue
             elif template is None:
                 msg = f"Unknown tag '{column}', it cannot be created from metadata"
                 logger.error(msg)
@@ -1017,15 +953,8 @@ def sync_curated_tags(df, tag_cols, qs, target, user) -> list[str]:
             else:
                 so_group = SiteObservationGroup(target=target)
                 so_group.save()
-                so_tag = SiteObservationTag(
-                    tag=tagname,
-                    tag_prefix='',
-                    upload_name=tagname,
-                    template=template,
-                    target=target,
-                    user=user,
-                    mol_group=so_group,
-                    short_tag=tagname,
+                so_tag = new_user_tag(
+                    target, template, tagname, user, mol_group=so_group
                 )
                 logger.debug('so tag instance: %s', so_tag)
                 so_tag.save()
@@ -1045,7 +974,7 @@ def sync_curated_tags(df, tag_cols, qs, target, user) -> list[str]:
 
     # user tags missing from the file are deleted
     for so_tag in curated_tags(target).exclude(pk__in=seen):
-        if so_tag.template.extendable and not so_tag.is_site:
+        if so_tag.template.extendable:
             logger.debug('deleting tag %s', so_tag)
             so_tag.delete()
 

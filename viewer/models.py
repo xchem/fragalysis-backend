@@ -1724,11 +1724,11 @@ class TagTemplate(models.Model):
 
     A tag created from an ontology template (e.g. 'Fragment screen')
     copies its name, description, colour and discourse link. The other
-    categories (XCA, Site, User defined, legacy) have a single template,
+    categories (XCA, User defined, legacy) have a single template,
     named after the category, and their tags are named by whoever
-    creates them: the loader, or users for Site and User defined. Those
-    two templates are extendable: a tag made from them can itself be
-    copied, applied to a new set of observations.
+    creates them: the loader, or users for User defined. The User
+    defined templates are extendable: users name the tags made from
+    them, and can edit and delete them.
     """
 
     name = models.TextField()
@@ -1738,8 +1738,7 @@ class TagTemplate(models.Model):
     colour = models.TextField(null=True)
     discourse_url = models.TextField(null=True)
     create_date = models.DateTimeField(default=timezone.now)
-    # users create tags from this template (Site and User defined), and
-    # can apply those to new sets of observations as copies
+    # users create named tags from this template (User defined)
     extendable = models.BooleanField(default=False)
 
     def __str__(self) -> str:
@@ -1747,12 +1746,6 @@ class TagTemplate(models.Model):
 
     def __repr__(self) -> str:
         return "<TagTemplate %r %r %r>" % (self.id, self.category, self.name)
-
-    @property
-    def is_site(self) -> bool:
-        # Site tags are extendable like User defined ones, but need a
-        # site definition
-        return self.extendable and self.category.category == 'Site'
 
     @classmethod
     def for_category(cls, category: TagCategory) -> "TagTemplate":
@@ -1774,8 +1767,6 @@ class TagTemplate(models.Model):
 
 
 class SiteObservationTag(models.Model):
-    # Copies of a Site or User defined tag share the name (tag),
-    # upload_name tells them apart
     tag = models.TextField()
     # generated shorter version of tag (without target name)
     short_tag = models.TextField(null=True)
@@ -1797,10 +1788,6 @@ class SiteObservationTag(models.Model):
         TagTemplate,
         on_delete=models.PROTECT,
     )
-    # residues forming the site, [{"chain": "A", "residues": [101, 102]}].
-    # Only Site tags have one, copied along when the tag is applied to a
-    # new set of observations
-    site_definition = models.JSONField(null=True, blank=True)
     site_observations = models.ManyToManyField(
         SiteObservation,
         through="SiteObvsSiteObservationTag",
@@ -1818,14 +1805,10 @@ class SiteObservationTag(models.Model):
     @property
     def is_locked(self) -> bool:
         """Locked tags can't be edited or deleted by users, only their
-        observations can be changed. That's everything but Site and User
-        defined tags (extendable templates).
+        observations can be changed. That's everything but User defined
+        tags (extendable templates).
         """
         return not self.template.extendable
-
-    @property
-    def is_site(self) -> bool:
-        return self.template.is_site
 
     def __str__(self) -> str:
         return f"{self.id}"
@@ -1838,7 +1821,7 @@ class SiteObservationTag(models.Model):
             # same name in different categories is fine, ontology tags
             # repeat across them (Fragmenstein, Cycle01...). Ontology
             # tags are named after their template, so there's one of
-            # each per target
+            # each per target, and User defined names are unique too
             models.UniqueConstraint(
                 fields=["target", "template", "upload_name"],
                 name="unique_siteobservationtag_target_template_upload_name",

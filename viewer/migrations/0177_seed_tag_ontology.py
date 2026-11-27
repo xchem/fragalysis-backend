@@ -100,9 +100,10 @@ ONTOLOGY = {
 # Categories whose tags users create per target (their templates are
 # extendable), as side -> [category]. The spec's Crystalform category is
 # the existing loader generated 'Crystalforms', not repeated here. The
-# spec has 'User defined' on both sides too
+# spec has 'User defined' on both sides too. Its Site category was
+# dropped, the loader's CanonSites tags (with aliases) do that job
 EXTENDABLE = {
-    HITS: ["Site", "User defined"],
+    HITS: ["User defined"],
     DESIGNS: ["User defined designs"],
 }
 

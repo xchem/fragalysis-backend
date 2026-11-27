@@ -1313,8 +1313,8 @@ class SiteObservationTagView(
     ISPyBSafeQuerySet,
 ):
     """Tags of site observations (api/siteobservation_tag). A new tag is
-    made from an ontology template or from one of the target's Site and
-    User defined tags, which curators create in api/target-specific-tags.
+    made from an ontology template, or from a User defined one with a
+    name of its own.
     """
 
     queryset = models.SiteObservationTag.objects.select_related(
@@ -1363,9 +1363,7 @@ class SiteObservationTagView(
 
     def perform_destroy(self, instance):
         if instance.is_locked:
-            raise PermissionDenied(
-                detail="Only Site and User defined tags can be deleted"
-            )
+            raise PermissionDenied(detail="Only User defined tags can be deleted")
         authorise_target_write(self.request, instance.target)
         super().perform_destroy(instance)
         clear_view_cache("tag")
@@ -1401,35 +1399,10 @@ class SiteObservationTagView(
         return self._change_observations(request, add=False)
 
 
-class TargetSpecificTagView(mixins.CreateModelMixin, viewsets.ReadOnlyModelViewSet):
-    """Templates curators create a target's Site and User defined tags
-    from (api/target-specific-tags), the extendable ones. Those tags are
-    then the templates of the target's own tags of the kind
-    (template "tag:<id>" in api/siteobservation_tag). Creating one takes the rights
-    to upload data to the target.
-    """
-
-    queryset = models.TagTemplate.objects.filter(extendable=True).select_related(
-        'category'
-    )
-    filterset_class = filters.TagTemplateFilter
-
-    def get_serializer_class(self):
-        if self.action == 'create':
-            return serializers.TargetSpecificTagSerializer
-        return serializers.TagTemplateSerializer
-
-    def perform_create(self, serializer):
-        # upload rights are checked by the serializer
-        super().perform_create(serializer)
-        clear_view_cache("tag")
-
-
 class TagTemplateView(viewsets.ReadOnlyModelViewSet):
-    """Target independent tag templates (api/tag_template). Curators create
-    tags from the extendable ones (?extendable=true, in
-    api/target-specific-tags), users from the ontology ones
-    (api/siteobservation_tag).
+    """Target independent tag templates (api/tag_template). Tags are
+    created from them in api/siteobservation_tag: from the extendable
+    (User defined) ones with a name, from the ontology ones as they are.
     """
 
     queryset = models.TagTemplate.objects.select_related('category')
