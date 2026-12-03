@@ -47,7 +47,7 @@ def media_root(settings, tmp_path):
 
 
 @pytest.fixture
-def media_target(media_root, user, make_project, make_target):
+def media_target(media_root, user, make_project, make_target, make_canon_site_conf):
     """A target with one upload and one observation to reference."""
     project = make_project("proposal", members=[user])
     target = make_target(project, title="Media")
@@ -73,7 +73,11 @@ def media_target(media_root, user, make_project, make_target):
         pdb_info="crystallographic_files/x0001.pdb",
     )
     SiteObservation.objects.create(
-        code=REF_CODE, experiment=experiment, smiles="CCO", version=1
+        code=REF_CODE,
+        experiment=experiment,
+        canon_site_conf=make_canon_site_conf(experiment),
+        smiles="CCO",
+        version=1,
     )
     return target
 
