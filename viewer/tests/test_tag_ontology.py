@@ -53,7 +53,7 @@ APPLIABLE = TagTemplate.objects.filter(extendable=False).exclude(
 
 
 @pytest.fixture
-def tag_target(user, make_project, make_target):
+def tag_target(user, make_project, make_target, make_canon_site_conf):
     """A target with a hit and a design observation."""
     project = make_project("tagproposal", members=[user])
     target = make_target(project, title="Tagged")
@@ -76,6 +76,8 @@ def tag_target(user, make_project, make_target):
         experiment=experiment,
         smiles="CCO",
         version=1,
+        # a design's pose takes its canon site from its inspirations
+        canon_site_conf=make_canon_site_conf(experiment),
     )
 
     computed_set = ComputedSet.objects.create(
