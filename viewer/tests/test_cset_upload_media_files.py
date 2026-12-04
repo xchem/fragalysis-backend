@@ -14,17 +14,7 @@ from rdkit.Chem import AllChem
 
 from viewer import cset_upload
 from viewer.cset_upload import MolOps, blank_mol_vals
-from viewer.models import Experiment, ExperimentUpload, SiteObservation, TagCategory
-
-# the categories TagManager.tag_new_site_observations looks up
-TAG_CATEGORIES = (
-    "Other",
-    "CanonSites",
-    "ConformerSites",
-    "Quatassemblies",
-    "Crystalforms",
-    "CrystalformSites",
-)
+from viewer.models import Experiment, ExperimentUpload, SiteObservation
 
 REF_CODE = "x0001a"
 
@@ -51,8 +41,6 @@ def media_target(media_root, user, make_project, make_target):
     """A target with one upload and one observation to reference."""
     project = make_project("proposal", members=[user])
     target = make_target(project, title="Media")
-    for category in TAG_CATEGORIES:
-        TagCategory.objects.get_or_create(category=category)
     target.zip_archive = "Media_proposal"
     target.save()
 
@@ -174,7 +162,7 @@ def test_unexpected_exception_leaves_no_mol_files(media_root, upload_mols, monke
     def _boom(*args, **kwargs):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(cset_upload.TagManager, "tag_new_site_observations", _boom)
+    monkeypatch.setattr(cset_upload.TagManager, "tag_new_designs", _boom)
 
     with pytest.raises(RuntimeError, match="boom"):
         upload_mols(("CCN", REF_CODE))

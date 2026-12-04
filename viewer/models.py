@@ -1701,73 +1701,93 @@ class DownloadLinks(models.Model):
 
 
 class TagCategory(models.Model):
-    category = models.CharField(
-        max_length=50, unique=True, help_text="The name of the tag category"
-    )
-    colour = models.CharField(
-        max_length=20, null=True, help_text="Expected to be an RGB string"
-    )
-    description = models.CharField(max_length=200, null=True)
+    category = models.TextField(unique=True)
+    # RGB string
+    colour = models.TextField(null=True)
+    description = models.TextField(null=True)
+    # tags apply to hits (experimental observations) if true, designs
+    # (computed observations) if false, never both
+    is_hit = models.BooleanField(default=True)
 
     def __str__(self):
         return str(self.category)
 
     def __repr__(self) -> str:
-        return "<TagCategory %r %r>" % (self.id, self.category)
+        return "<TagCategory %r %r %r>" % (self.id, self.category, self.is_hit)
+
+
+class TagTemplate(models.Model):
+    """Target independent part of a tag, every SiteObservationTag has one.
+
+    Templates are seeded by data migration, users never create or edit
+    them. The tag's category comes from here.
+
+    A tag created from an ontology template (e.g. 'Fragment screen')
+    copies its name, description, colour and discourse link. The other
+    categories (XCA, User defined, legacy) have a single template,
+    named after the category, and their tags are named by whoever
+    creates them: the loader, or users for User defined. The User
+    defined templates are extendable: users name the tags made from
+    them, and can edit and delete them.
+    """
+
+    name = models.TextField()
+    category = models.ForeignKey(TagCategory, on_delete=models.PROTECT)
+    description = models.TextField(null=True)
+    # RGB string
+    colour = models.TextField(null=True)
+    discourse_url = models.TextField(null=True)
+    create_date = models.DateTimeField(default=timezone.now)
+    # users create named tags from this template (User defined)
+    extendable = models.BooleanField(default=False)
+
+    def __str__(self) -> str:
+        return f"{self.name}"
+
+    def __repr__(self) -> str:
+        return "<TagTemplate %r %r %r>" % (self.id, self.category, self.name)
+
+    @classmethod
+    def for_category(cls, category: TagCategory) -> "TagTemplate":
+        """The generic template of a target specific category."""
+        template, _ = cls.objects.get_or_create(
+            category=category,
+            name=category.category,
+            defaults={"description": category.description},
+        )
+        return template
 
     class Meta:
-        db_table = 'viewer_tagcategory'
+        constraints = [
+            models.UniqueConstraint(
+                fields=["category", "name"],
+                name="unique_tagtemplate_category_name",
+            ),
+        ]
 
 
-class Tag(models.Model):
-    tag = models.TextField(help_text="The (unique) name of the tag")
-    short_tag = models.TextField(
-        null=True,
-        help_text="The generated shorter version of tag (without target name)",
-    )
-    tag_prefix = models.TextField(
-        null=True, help_text="Tag prefix for auto-generated tags"
-    )
+class SiteObservationTag(models.Model):
+    tag = models.TextField()
+    # generated shorter version of tag (without target name)
+    short_tag = models.TextField(null=True)
+    # prefix of auto-generated tags
+    tag_prefix = models.TextField(null=True)
     upload_name = models.TextField(null=True)
-    category = models.ForeignKey(TagCategory, on_delete=models.CASCADE)
     target = models.ForeignKey(Target, on_delete=models.CASCADE)
     user = models.ForeignKey(User, null=True, on_delete=models.CASCADE)
     create_date = models.DateTimeField(default=timezone.now)
-    colour = models.CharField(
-        max_length=20, null=True, help_text="Expected to be an RGB string"
-    )
-    discourse_url = models.TextField(max_length=1000, null=True)
+    # RGB string
+    colour = models.TextField(null=True)
+    discourse_url = models.TextField(null=True)
+    # the tag's description, not Django's help_text
     help_text = models.TextField(null=True)
-    meta_category = models.TextField(null=True)
-    additional_info = models.JSONField(
-        encoder=DjangoJSONEncoder,
-        null=True,
-        help_text="Optional JSON field containing name/value pairs for future use",
-    )
+    additional_info = models.JSONField(null=True)
     hidden = models.BooleanField(default=False)
-
-    def __str__(self) -> str:
-        return f"{self.tag}"
-
-    def __repr__(self) -> str:
-        return "<Tag %r %r %r %r %r %r>" % (
-            self.id,
-            self.tag,
-            self.upload_name,
-            self.category,
-            self.target,
-            self.user,
-        )
-
-    class Meta:
-        abstract = True
-        unique_together = (
-            'upload_name',
-            'target',
-        )
-
-
-class SiteObservationTag(Tag):
+    # the category comes from the template
+    template = models.ForeignKey(
+        TagTemplate,
+        on_delete=models.PROTECT,
+    )
     site_observations = models.ManyToManyField(
         SiteObservation,
         through="SiteObvsSiteObservationTag",
@@ -1777,20 +1797,41 @@ class SiteObservationTag(Tag):
         "scoring.SiteObservationGroup", null=True, blank=True, on_delete=models.SET_NULL
     )
 
+    @property
+    def tag_category(self) -> TagCategory:
+        """Category of the tag, always via the template."""
+        return self.template.category
+
+    @property
+    def is_locked(self) -> bool:
+        """Locked tags can't be edited or deleted by users, only their
+        observations can be changed. That's everything but User defined
+        tags (extendable templates).
+        """
+        return not self.template.extendable
+
     def __str__(self) -> str:
         return f"{self.id}"
 
     def __repr__(self) -> str:
         return "<SiteObservationTag %r %r>" % (self.id, self.site_observations)
 
+    class Meta:
+        constraints = [
+            # same name in different categories is fine, ontology tags
+            # repeat across them (Fragmenstein, Cycle01...). Ontology
+            # tags are named after their template, so there's one of
+            # each per target, and User defined names are unique too
+            models.UniqueConstraint(
+                fields=["target", "template", "upload_name"],
+                name="unique_siteobservationtag_target_template_upload_name",
+            ),
+        ]
+
 
 class SiteObvsSiteObservationTag(models.Model):
-    site_obvs_tag = models.ForeignKey(
-        SiteObservationTag, null=False, on_delete=models.CASCADE
-    )
-    site_observation = models.ForeignKey(
-        SiteObservation, null=False, on_delete=models.CASCADE
-    )
+    site_obvs_tag = models.ForeignKey(SiteObservationTag, on_delete=models.CASCADE)
+    site_observation = models.ForeignKey(SiteObservation, on_delete=models.CASCADE)
 
     class Meta:
         constraints = [
@@ -1802,18 +1843,6 @@ class SiteObvsSiteObservationTag(models.Model):
                 name="unique_siteobservationtagcontents",
             ),
         ]
-
-
-class SessionProjectTag(Tag):
-    """Data for SessionProjectTag(s) inherited from Tag."""
-
-    session_projects = models.ManyToManyField(SessionProject)
-
-    def __str__(self) -> str:
-        return f"{self.id}"
-
-    def __repr__(self) -> str:
-        return "<SessionProjectTag %r>" % self.id
 
 
 class JobFileTransfer(models.Model):

@@ -26,6 +26,12 @@ from viewer import models
 
 # from viewer.cset_upload import EMPTY_VALUES
 from viewer.permissions import authorise_target_write
+from viewer.tags import (
+    check_observation_groups,
+    new_tag_templates,
+    new_template_tag,
+    new_user_tag,
+)
 from viewer.target_blog import ImageFetchError, fetch_image
 from viewer.target_loader import XTALFORMS_FILE
 from viewer.target_set_upload import sanitize_mol
@@ -699,15 +705,6 @@ class SessionProjectReadSerializer(serializers.ModelSerializer):
     target = TargetSerializer(read_only=True)
     project = ProjectSerializer(read_only=True)
     target = TargetSerializer(read_only=True)
-    # This is for the new tags functionality. The old tags field is left here for backwards
-    # compatibility
-    session_project_tags = serializers.SerializerMethodField()
-
-    def get_session_project_tags(self, obj):
-        sp_tags = models.SessionProjectTag.objects.filter(
-            session_projects=obj.id
-        ).values()
-        return sp_tags
 
     class Meta:
         model = models.SessionProject
@@ -720,7 +717,6 @@ class SessionProjectReadSerializer(serializers.ModelSerializer):
             'project',
             'author',
             'tags',
-            'session_project_tags',
         )
 
 
@@ -854,30 +850,205 @@ class TagCategorySerializer(serializers.ModelSerializer):
         fields = '__all__'
 
 
+class TagTemplateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = models.TagTemplate
+        fields = '__all__'
+
+
+class NewTagTemplateField(serializers.PrimaryKeyRelatedField):
+    """What a new tag is made from: an ontology template, or a User
+    defined one (the tag then needs a name).
+
+    On an existing tag the template can't change, but the frontend sends
+    it back on save, whatever the template.
+    """
+
+    def get_queryset(self):
+        return new_tag_templates().select_related('category')
+
+    def to_internal_value(self, data):
+        instance = self.parent.instance
+        if instance is not None and str(data) == str(instance.template_id):
+            return instance.template
+        return super().to_internal_value(data)
+
+
 class SiteObservationTagSerializer(serializers.ModelSerializer):
+    # Fields of locked tags (all but User defined) that can't
+    # be changed, only site_observations can. The name can't change on
+    # any tag
+    LOCKED_FIELDS = (
+        'short_tag',
+        'colour',
+        'discourse_url',
+        'hidden',
+        'additional_info',
+        'mol_group',
+    )
+
+    # Incoming values are dropped without complaint on locked tags: the
+    # frontend sends the whole tag on every save with help_text = tag name, user = whoever
+    # saves and create_date
+    IGNORED_ON_LOCKED = ('help_text', 'user', 'create_date')
+
+    @staticmethod
+    def _same_value(new, current) -> bool:
+        # related objects compare by pk, frontend echoes ids back
+        return getattr(new, 'pk', new) == getattr(current, 'pk', current)
+
     site_observations = serializers.PrimaryKeyRelatedField(
         many=True, queryset=models.SiteObservation.objects.all()
     )
+    template = NewTagTemplateField(required=False)
+    is_hit = serializers.SerializerMethodField()
+    is_locked = serializers.SerializerMethodField()
+
+    def get_is_hit(self, obj) -> bool:
+        return obj.tag_category.is_hit
+
+    def get_is_locked(self, obj) -> bool:
+        return obj.is_locked
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # the category lives in the template, shown for the frontend
+        data['category'] = instance.template.category_id
+        return data
+
+    def _fixed_fields(self) -> tuple[dict, tuple[str, ...]]:
+        """Fields that can't be changed on the instance, with their current
+        values, and the fields whose incoming values are ignored.
+        """
+        instance = self.instance
+        fixed = {
+            'target': instance.target,
+            'template': instance.template,
+            # names are set at creation
+            'tag': instance.tag,
+        }
+        if instance.is_locked:
+            for field in self.LOCKED_FIELDS:
+                fixed[field] = getattr(instance, field)
+            return fixed, self.IGNORED_ON_LOCKED
+        return fixed, ()
+
+    def validate_observations(self, target, so_tag, site_observations) -> None:
+        if not site_observations:
+            return
+        pks = {k.pk for k in site_observations}
+        on_target = set(
+            models.SiteObservation.filter_manager.by_target(target)
+            .filter(pk__in=pks)
+            .values_list('pk', flat=True)
+        )
+        if pks - on_target:
+            raise serializers.ValidationError(
+                {
+                    'site_observations': 'Observations not in target'
+                    + f' {target.title}: {sorted(pks - on_target)}'
+                }
+            )
+        errors = check_observation_groups(so_tag, site_observations)
+        if errors:
+            raise serializers.ValidationError({'site_observations': errors})
+
+    # what a new User defined tag takes from the POST, besides the name
+    USER_TAG_FIELDS = (
+        'short_tag',
+        'colour',
+        'discourse_url',
+        'help_text',
+        'additional_info',
+        'hidden',
+    )
+
+    def _new_tag(self, data) -> models.SiteObservationTag:
+        """Unsaved tag a POST creates: the target's tag from an ontology
+        template, which takes everything from the template, or a User
+        defined tag named in the POST. Other incoming fields are ignored.
+        """
+        template = data.get('template')
+        target = data['target']
+        if template is None:
+            raise serializers.ValidationError({'template': 'This field is required.'})
+        if template.extendable:
+            name = data.get('tag')
+            if not name:
+                raise serializers.ValidationError(
+                    {'tag': 'User defined tags need a name'}
+                )
+        else:
+            name = template.name
+        if models.SiteObservationTag.objects.filter(
+            target=target, template=template, upload_name=name
+        ).exists():
+            raise serializers.ValidationError(
+                {
+                    'template': f"Target {target.title} already has this tag,"
+                    + ' change its observations instead'
+                }
+            )
+        if not template.extendable:
+            return new_template_tag(target, template)
+        user = self.context['request'].user
+        return new_user_tag(
+            target,
+            template,
+            name,
+            user if user.is_authenticated else None,
+            **{k: data[k] for k in self.USER_TAG_FIELDS if k in data},
+        )
+
+    def validate(self, data):
+        data = super().validate(data)
+        if self.instance is None:
+            so_tag = self._new_tag(data)
+            data = {
+                'new_tag': so_tag,
+                'site_observations': data.get('site_observations', []),
+            }
+        else:
+            fixed, ignored = self._fixed_fields()
+            for field in ignored:
+                data.pop(field, None)
+            for field, current in fixed.items():
+                if field in data and not self._same_value(data[field], current):
+                    raise serializers.ValidationError(
+                        {field: 'This field cannot be changed on this tag'}
+                    )
+                data.pop(field, None)
+            so_tag = self.instance
+
+        if 'site_observations' in data:
+            self.validate_observations(so_tag.target, so_tag, data['site_observations'])
+
+        return data
 
     def create(self, validated_data):
-        # populate 'upload_name' field at object creation
-        validated_data['upload_name'] = validated_data['tag']
-        return super().create(validated_data)
+        so_tag = validated_data['new_tag']
+        with transaction.atomic():
+            so_tag.save()
+            so_tag.site_observations.add(*validated_data['site_observations'])
+        return so_tag
 
     class Meta:
         model = models.SiteObservationTag
         fields = '__all__'
-        extra_kwargs = {
-            "id": {"read_only": True},
-            "upload_name": {"read_only": True},
-            "tag_prefix": {"read_only": True},
-        }
+        read_only_fields = ('upload_name', 'tag_prefix')
+        # an ontology tag takes its name from the template
+        extra_kwargs = {'tag': {'required': False}}
+        # unique (target, template, upload_name) would make the template
+        # required, _new_tag checks it with a clearer message
+        validators: list = []
 
 
-class SessionProjectTagSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = models.SessionProjectTag
-        fields = '__all__'
+class TagObservationsSerializer(serializers.Serializer):
+    """Payload for adding/removing observations to/from a tag."""
+
+    site_observations = serializers.PrimaryKeyRelatedField(
+        many=True, queryset=models.SiteObservation.objects.all()
+    )
 
 
 class DownloadStructuresSerializer(serializers.Serializer):

@@ -82,11 +82,7 @@ router.register(
     viewer_views.SiteObservationTagView,
     basename='siteobservation_tag',
 )
-router.register(
-    "session_project_tag",
-    viewer_views.SessionProjectTagView,
-    basename='session_project_tag',
-)
+router.register("tag_template", viewer_views.TagTemplateView, basename='tag_template')
 
 # Download a zip file of the requested contents
 router.register(
@@ -198,6 +194,11 @@ router.register("user", viewer_views.TASStatsView, basename='user')
 router.register("user_roles", viewer_views.UserRoleView, basename='user_roles')
 # The members of a target access string, e.g. /api/tas/?tas=lb32627-66
 router.register("tas", viewer_views.TASUsersView, basename='tas')
+router.register(
+    "design-review-export",
+    viewer_views.DesignReviewExportView,
+    basename='design_review_export',
+)
 
 # Squonk Jobs
 router.register(
