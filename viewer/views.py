@@ -96,6 +96,7 @@ from .discourse import (
 )
 from .download_structures import download_capacity_exceeded, get_download_params
 from .forms import CSetForm
+from .review_export import export_design_review, export_filename
 from .squonk_job_file_transfer import (
     TfrFileNotFoundError,
     TfrValidationError,
@@ -3293,6 +3294,43 @@ class DownloadComputedSetView(ISPyBSafeQuerySet):
             'attachment; filename="%s"' % f'{computed_set.name}.zip'
         )
         response['Content-Length'] = zip_buffer.getbuffer().nbytes
+        return response
+
+
+class DesignReviewExportView(viewsets.ViewSet):
+    """The review of a target's designs as SDF (api/design-review-export).
+
+    GET ?target_id=<id>. Access is the upload rule (project membership,
+    not checked when AUTHENTICATE_UPLOAD is off), see
+    viewer.permissions.authorise_target_write. See viewer.review_export
+    for the contents.
+    """
+
+    def list(self, request, *args, **kwargs):
+        del args, kwargs
+
+        target_id = request.query_params.get('target_id')
+        if not target_id or not target_id.isdigit():
+            return Response(
+                {'target_id': ['A numeric target_id is required']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        target = get_object_or_404(models.Target, pk=int(target_id))
+        authorise_target_write(request, target)
+
+        export_date = datetime.now(timezone.utc).date()
+        logger.info(
+            'User "%s" exporting design review of %s',
+            request.user.username,
+            target.title,
+        )
+        sdf = export_design_review(target, export_date)
+
+        response = HttpResponse(sdf, content_type='chemical/x-mdl-sdfile')
+        response[
+            'Content-Disposition'
+        ] = f'attachment; filename="{export_filename(target, export_date)}"'
         return response
 
 
