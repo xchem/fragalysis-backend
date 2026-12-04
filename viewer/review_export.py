@@ -10,8 +10,9 @@ Provenance is per molecule: a design can be in several computed sets, each
 with its own scores, so every design gets one source set (the most
 recently uploaded one it is in) and its scores are read from that set only.
 
-The export changes nothing, in particular the latest quality status is not
-promoted to main status.
+Exporting is also the review's sign-off: each exported design's latest
+quality status (the one in the SDF) becomes its main status. Designs left
+out of the SDF (unreadable mol) keep their main status.
 """
 
 import logging
@@ -20,6 +21,7 @@ from datetime import date
 from io import StringIO
 from pathlib import Path
 
+from django.db import transaction
 from django.db.models import Prefetch
 from rdkit import Chem
 
@@ -140,6 +142,26 @@ def read_mol(so: SiteObservation) -> Chem.Mol | None:
     return mol
 
 
+def promote_to_main(statuses: list[SiteObservationQualityStatus]) -> None:
+    """Make these statuses the main status of their observations.
+
+    Bulk version of SiteObservationQualityStatus.save(): the other main
+    statuses are cleared first, the partial unique constraint allows one
+    main per observation.
+    """
+    if not statuses:
+        return
+    status_ids = [s.pk for s in statuses]
+    SiteObservationQualityStatus.objects.select_for_update().filter(
+        site_observation__in=[s.site_observation_id for s in statuses],
+        main_status=True,
+    ).exclude(pk__in=status_ids).update(main_status=False)
+    SiteObservationQualityStatus.objects.filter(pk__in=status_ids).update(
+        main_status=True
+    )
+
+
+@transaction.atomic
 def export_design_review(target: Target, export_date: date) -> str:
     """The target's current designs and their review as SDF text.
 
@@ -154,6 +176,9 @@ def export_design_review(target: Target, export_date: date) -> str:
     - <score name>: raw values from the source set, exact upload names;
       scores named like the fields above, or tag_..., are left out
     - export_date
+
+    The exported quality statuses become main (see promote_to_main), in
+    the same transaction: if the export fails nothing is promoted.
     """
     designs = current_designs(target)
     tags = design_tags(target)
@@ -215,6 +240,7 @@ def export_design_review(target: Target, export_date: date) -> str:
     buff = StringIO()
     writer = Chem.SDWriter(buff)
     exported = 0
+    exported_statuses = []
     for so in designs:
         mol = read_mol(so)
         if mol is None:
@@ -244,14 +270,19 @@ def export_design_review(target: Target, export_date: date) -> str:
 
         writer.write(mol)
         exported += 1
+        if latest:
+            exported_statuses.append(latest)
 
     # SDWriter buffers: without close() the StringIO may still be empty
     writer.close()
 
+    promote_to_main(exported_statuses)
+
     logger.info(
-        "Exported %s of %s designs of target %s",
+        "Exported %s of %s designs of target %s, %s statuses promoted to main",
         exported,
         len(designs),
         target.title,
+        len(exported_statuses),
     )
     return buff.getvalue()

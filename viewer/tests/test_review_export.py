@@ -1,9 +1,9 @@
-"""Tests for the design review export (api/design-review-export).
+"""Tests for the design review export (POST api/design-review-export).
 
 One SDF of the target's current designs: latest quality status and its
 comment and reviewer, design tags as tag_<category>_<name> True/False, scores (exact names) from the design's source
 computed set (the most recently uploaded one it's in) and the export
-date. Nothing in the database changes.
+date. Exporting promotes each exported design's latest status to main.
 """
 
 from datetime import date, datetime, timedelta, timezone
@@ -239,7 +239,7 @@ def test_design_tags_are_true_false_columns(review_target):
 
 
 @pytest.mark.django_db
-def test_latest_review_exported_and_nothing_promoted(review_target, make_user):
+def test_latest_review_exported_and_promoted_to_main(review_target, make_user):
     a = review_target.designs["a"]
     when = datetime(2026, 11, 10, tzinfo=timezone.utc)
     main = _status(a, "GOOD", "first look", when, make_user("first"))
@@ -258,6 +258,47 @@ def test_latest_review_exported_and_nothing_promoted(review_target, make_user):
     assert mols["design-b"]["quality_comment"] == ""
     assert mols["design-b"]["user_id"] == ""
 
+    # the exported status is now main, the old main isn't
+    main.refresh_from_db()
+    latest.refresh_from_db()
+    assert not main.main_status
+    assert latest.main_status
+    assert not SiteObservationQualityStatus.objects.filter(
+        site_observation=review_target.designs["b"]
+    ).exists()
+
+
+@pytest.mark.django_db
+def test_promotion_when_latest_is_already_main(review_target, make_user):
+    a = review_target.designs["a"]
+    when = datetime(2026, 11, 10, tzinfo=timezone.utc)
+    older = _status(a, "BAD", "clashes", when, make_user("first"))
+    latest = _status(a, "GOOD", "fine", when + timedelta(hours=1), make_user("last"))
+    latest.main_status = True
+    latest.save()
+
+    _export(review_target)
+
+    older.refresh_from_db()
+    latest.refresh_from_db()
+    assert not older.main_status
+    assert latest.main_status
+
+
+@pytest.mark.django_db
+def test_design_left_out_of_export_is_not_promoted(
+    review_target, media_root, make_user
+):
+    c = review_target.designs["c"]
+    when = datetime(2026, 11, 10, tzinfo=timezone.utc)
+    main = _status(c, "GOOD", "first look", when, make_user("first"))
+    main.main_status = True
+    main.save()
+    latest = _status(c, "BAD", "clashes", when + timedelta(hours=1))
+    (media_root / "computed_set_data/c.mol").unlink()
+
+    assert "design-c" not in _export(review_target)
+
     main.refresh_from_db()
     latest.refresh_from_db()
     assert main.main_status
@@ -273,7 +314,9 @@ def test_design_without_mol_file_is_skipped(review_target, media_root):
 
 @pytest.mark.django_db
 def test_endpoint_returns_sdf_attachment(review_target, authenticated_client):
-    response = authenticated_client.get(URL, {"target_id": review_target.pk})
+    response = authenticated_client.post(
+        URL, {"target_id": review_target.pk}, format="json"
+    )
 
     assert response.status_code == 200
     assert response["Content-Disposition"].startswith(
@@ -286,7 +329,7 @@ def test_endpoint_returns_sdf_attachment(review_target, authenticated_client):
 def test_endpoint_refuses_non_member(review_target, api_client, make_user):
     api_client.force_authenticate(user=make_user("outsider"))
 
-    response = api_client.get(URL, {"target_id": review_target.pk})
+    response = api_client.post(URL, {"target_id": review_target.pk}, format="json")
 
     assert response.status_code == 403
 
@@ -297,12 +340,30 @@ def test_endpoint_open_when_upload_authentication_is_off(
 ):
     settings.AUTHENTICATE_UPLOAD = False
 
-    response = api_client.get(URL, {"target_id": review_target.pk})
+    response = api_client.post(URL, {"target_id": review_target.pk}, format="json")
 
     assert response.status_code == 200
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("params, code", [({}, 400), ({"target_id": 999999}, 404)])
+@pytest.mark.parametrize(
+    "params, code",
+    [({}, 400), ({"target_id": "x"}, 400), ({"target_id": 999999}, 404)],
+)
 def test_endpoint_bad_target(review_target, authenticated_client, params, code):
-    assert authenticated_client.get(URL, params).status_code == code
+    assert authenticated_client.post(URL, params, format="json").status_code == code
+
+
+@pytest.mark.django_db
+def test_endpoint_get_not_allowed(review_target, authenticated_client):
+    """The export promotes statuses, so a GET (link, prefetch, cross-site
+    request without CSRF check) must not trigger it.
+    """
+    a = review_target.designs["a"]
+    latest = _status(a, "GOOD", "fine", datetime(2026, 11, 10, tzinfo=timezone.utc))
+
+    response = authenticated_client.get(URL, {"target_id": review_target.pk})
+
+    assert response.status_code == 405
+    latest.refresh_from_db()
+    assert not latest.main_status
