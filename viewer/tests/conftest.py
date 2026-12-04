@@ -19,7 +19,15 @@ import ta_auth_connector
 from django.contrib.auth.models import User
 from rest_framework.test import APIClient
 
-from viewer.models import Project, Target
+from viewer.models import (
+    CanonSite,
+    CanonSiteConf,
+    Experiment,
+    Project,
+    Target,
+    Xtalform,
+    XtalformSite,
+)
 
 
 @pytest.fixture
@@ -81,6 +89,39 @@ def make_target(db) -> Callable[..., Target]:
         return Target.objects.create(title=title, project=project)
 
     return _make_target
+
+
+@pytest.fixture
+def make_canon_site_conf(db) -> Callable[..., CanonSiteConf]:
+    """Factory returning a CanonSiteConf in a canon site of the experiment's target.
+
+    A canon site has no target of its own; ``CanonSite.filter_manager.by_target``
+    reaches it through XtalformSite -> Xtalform -> Experiment, so the experiment
+    is given a crystal form (if it has none) and the canon site an xtalform site
+    in it. Calling it again with the same name reuses the canon site.
+    """
+
+    def _make(experiment: Experiment, name: str = "A1") -> CanonSiteConf:
+        if experiment.xtalform is None:
+            experiment.xtalform = Xtalform.objects.create(name=f"{experiment.code}-xf")
+            experiment.save()
+        canon_site = (
+            CanonSite.filter_manager.by_target(experiment.experiment_upload.target)
+            .filter(name=name)
+            .first()
+        )
+        if canon_site is None:
+            canon_site = CanonSite.objects.create(name=name, residues=[])
+        XtalformSite.objects.get_or_create(
+            xtalform=experiment.xtalform,
+            canon_site=canon_site,
+            defaults={"lig_chain": "A", "residues": [], "xtalform_site_id": name},
+        )
+        return CanonSiteConf.objects.create(
+            canon_site=canon_site, name=f"{name}+{experiment.code}", residues=[]
+        )
+
+    return _make
 
 
 @pytest.fixture

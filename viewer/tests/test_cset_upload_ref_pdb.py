@@ -29,7 +29,9 @@ HEADER = {
 
 
 @pytest.fixture
-def ref_target(settings, tmp_path, user, make_project, make_target):
+def ref_target(
+    settings, tmp_path, user, make_project, make_target, make_canon_site_conf
+):
     """A target with one upload, and a factory adding observations to it."""
     media_root = tmp_path / "media"
     media_root.mkdir()
@@ -63,6 +65,7 @@ def ref_target(settings, tmp_path, user, make_project, make_target):
             code=code,
             longcode=longcode,
             experiment=experiment,
+            canon_site_conf=make_canon_site_conf(experiment),
             smiles="CCO",
             version=1,
             superseded=superseded,
