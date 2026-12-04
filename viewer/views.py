@@ -3300,17 +3300,19 @@ class DownloadComputedSetView(ISPyBSafeQuerySet):
 class DesignReviewExportView(viewsets.ViewSet):
     """The review of a target's designs as SDF (api/design-review-export).
 
-    GET ?target_id=<id>. Access is the upload rule (project membership,
-    not checked when AUTHENTICATE_UPLOAD is off), see
+    POST with target_id in the body (JSON or form). A POST, not a GET,
+    because the export isn't read-only: the exported (latest) quality
+    statuses become main statuses. Access is the upload rule (project
+    membership, not checked when AUTHENTICATE_UPLOAD is off), see
     viewer.permissions.authorise_target_write. See viewer.review_export
     for the contents.
     """
 
-    def list(self, request, *args, **kwargs):
+    def create(self, request, *args, **kwargs):
         del args, kwargs
 
-        target_id = request.query_params.get('target_id')
-        if not target_id or not target_id.isdigit():
+        target_id = str(request.data.get('target_id', ''))
+        if not target_id.isdigit():
             return Response(
                 {'target_id': ['A numeric target_id is required']},
                 status=status.HTTP_400_BAD_REQUEST,
