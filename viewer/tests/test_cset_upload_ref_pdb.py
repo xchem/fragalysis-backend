@@ -205,3 +205,15 @@ def test_name_prefix_is_not_guessed(ref_target, upload_ref_pdb):
         upload_ref_pdb("x0008a_extra")
 
     _assert_nothing_uploaded()
+
+
+@pytest.mark.django_db
+def test_resolved_observation_is_stored_as_the_reference(ref_target, upload_ref_pdb):
+    ref = ref_target.observation("x0010a")
+
+    computed_set = upload_ref_pdb("x0010a")
+
+    virtual = SiteObservation.objects.get(
+        computedsetsiteobservation__computed_set=computed_set
+    )
+    assert virtual.virtual_ref_observation == ref

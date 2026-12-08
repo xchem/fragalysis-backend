@@ -663,13 +663,13 @@ class MolOps:
         if isinstance(ref_so, SiteObservation):
             # code = ref_so.code
             pdb_info = ref_so.experiment.pdb_info
-            # lhs_so = ref_so
+            ref_observation = ref_so
             xtalform_site = ref_so.xtalform_site
             canon_site_conf = ref_so.canon_site_conf
         else:
             # code = None
             pdb_info = ref_so
-            # lhs_so = None
+            ref_observation = None
             xtalform_site = None
             canon_site_conf = None
 
@@ -697,6 +697,7 @@ class MolOps:
             virtual_ref_url=ref_url,
             virtual_rationale=rationale,
             virtual_pdb_info=pdb_info,
+            virtual_ref_observation=ref_observation,
         )
         new_so.save()
 
