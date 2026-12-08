@@ -9,6 +9,7 @@ filter out.
 Provenance is per molecule: a design can be in several computed sets, each
 with its own scores, so every design gets one source set (the most
 recently uploaded one it is in) and its scores are read from that set only.
+Inspirations are per set as well and come from the source set too.
 
 Exporting is also the review's sign-off: each exported design's latest
 quality status (the one in the SDF) becomes its main status. Designs left
@@ -27,6 +28,7 @@ from rdkit import Chem
 
 from viewer.cset_upload import HEADER_MOL_FIELDS
 from viewer.models import (
+    ComputedInspiration,
     ComputedSet,
     Result,
     SiteObservation,
@@ -44,6 +46,8 @@ TAG_PREFIX = "tag_"
 FIXED_FIELDS = (
     "fragalysis_id",
     "virtual_name",
+    "ref_mols",
+    "ref_pdb",
     "source_upload",
     "computed_set",
     "quality_status",
@@ -94,6 +98,7 @@ def current_designs(target: Target) -> list[SiteObservation]:
     return list(
         SiteObservation.objects.filter(computed_set__target=target)
         .distinct()
+        .select_related("virtual_ref_observation")
         .prefetch_related(
             Prefetch(
                 "siteobservationqualitystatus_set",
@@ -142,6 +147,42 @@ def read_mol(so: SiteObservation) -> Chem.Mol | None:
     return mol
 
 
+def ref_pdb(so: SiteObservation) -> str:
+    """What the design's ref_pdb named: the reference observation's code,
+    or the uploaded pdb's file name when the reference was a pdb.
+
+    Only one of the two: with a reference observation virtual_pdb_info
+    is that observation's experiment pdb, not an uploaded one.
+    """
+    if so.virtual_ref_observation:
+        return so.virtual_ref_observation.code or ""
+    return so.get_filename() or ""
+
+
+def inspirations(
+    designs: list[SiteObservation], source_csets: dict[int, ComputedSet]
+) -> dict[int, list[str]]:
+    """Codes of each design's inspirations in its source set, in upload
+    order (the order of ref_mols).
+    """
+    codes: dict[int, list[str]] = defaultdict(list)
+    qs = (
+        ComputedInspiration.objects.filter(
+            site_observation__in=designs,
+            computed_set__in={cs.pk for cs in source_csets.values()},
+        )
+        .select_related("computed_inspiration")
+        .order_by("pk")
+    )
+    for insp in qs:
+        source = source_csets.get(insp.site_observation_id)
+        if source is None or insp.computed_set_id != source.pk:
+            # inspiration from another set the design is also in
+            continue
+        codes[insp.site_observation_id].append(insp.computed_inspiration.code)
+    return codes
+
+
 def promote_to_main(statuses: list[SiteObservationQualityStatus]) -> None:
     """Make these statuses the main status of their observations.
 
@@ -168,6 +209,9 @@ def export_design_review(target: Target, export_date: date) -> str:
     Fields per molecule:
     - _Name: the name in the uploaded SDF (Fragalysis name if missing)
     - fragalysis_id, virtual_name: the design in Fragalysis
+    - ref_mols: comma separated codes of the inspirations in the source set
+    - ref_pdb: the reference observation's code or the uploaded pdb's
+      file name (see ref_pdb())
     - source_upload, computed_set: the set the scores come from
     - quality_status, quality_comment, user_id: the most recent quality
       status, its comment and who set it, empty if the design hasn't been
@@ -187,6 +231,7 @@ def export_design_review(target: Target, export_date: date) -> str:
     source_csets = {
         so.pk: so.csets_newest_first[0] for so in designs if so.csets_newest_first
     }
+    insp_codes = inspirations(designs, source_csets)
 
     results = list(
         Result.objects.filter(
@@ -249,6 +294,8 @@ def export_design_review(target: Target, export_date: date) -> str:
         mol.SetProp("_Name", so.virtual_molecule_name or so.virtual_name or "")
         mol.SetProp("fragalysis_id", str(so.pk))
         mol.SetProp("virtual_name", so.virtual_name or "")
+        mol.SetProp("ref_mols", ",".join(insp_codes[so.pk]))
+        mol.SetProp("ref_pdb", ref_pdb(so))
 
         source = source_csets[so.pk]
         mol.SetProp("source_upload", Path(source.submitted_sdf.name or "").name)
