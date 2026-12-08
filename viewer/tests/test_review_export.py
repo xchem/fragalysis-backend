@@ -12,6 +12,7 @@ import pytest
 from rdkit import Chem
 
 from viewer.models import (
+    ComputedInspiration,
     ComputedSet,
     ComputedSetSiteObservation,
     QualityStatusType,
@@ -163,6 +164,53 @@ def test_scores_come_from_the_source_set_only(review_target):
     assert mols["design-b"]["ddG"] == "-2.0"
     assert mols["design-a"]["ddG"] == "-3.0"
     assert "ddG" not in mols["design-c"]
+
+
+def _observation(code):
+    return SiteObservation.objects.create(code=code, smiles="C")
+
+
+@pytest.mark.django_db
+def test_inspirations_come_from_the_source_set_in_upload_order(review_target):
+    b = review_target.designs["b"]
+    x, y, z = (_observation(c) for c in ("x0001a", "x0002a", "x0003a"))
+    # b is in both sets with different inspirations, newer is its source
+    for so, insp, cset in (
+        (b, x, review_target.older),
+        (b, z, review_target.newer),
+        (b, y, review_target.newer),
+    ):
+        ComputedInspiration.objects.create(
+            site_observation=so, computed_inspiration=insp, computed_set=cset
+        )
+
+    mols = _export(review_target)
+
+    assert mols["design-b"]["ref_mols"] == "x0003a,x0002a"
+    assert mols["design-a"]["ref_mols"] == ""
+
+
+@pytest.mark.django_db
+def test_ref_pdb_is_reference_observation_code(review_target):
+    a = review_target.designs["a"]
+    a.virtual_ref_observation = _observation("x0001a")
+    # the reference's experiment pdb is copied here too, not exported
+    a.virtual_pdb_info = "target_loader_data/x0001_apo.pdb"
+    a.save()
+
+    assert _export(review_target)["design-a"]["ref_pdb"] == "x0001a"
+
+
+@pytest.mark.django_db
+def test_ref_pdb_is_uploaded_pdb_file_name(review_target):
+    a = review_target.designs["a"]
+    a.virtual_pdb_info = "computed_set_data/A0486a#abc123.pdb_def456"
+    a.save()
+
+    mols = _export(review_target)
+
+    assert mols["design-a"]["ref_pdb"] == "A0486a.pdb"
+    assert mols["design-b"]["ref_pdb"] == ""
 
 
 @pytest.mark.django_db
