@@ -36,7 +36,6 @@ from viewer.models import (
     SiteObservationTag,
     Target,
 )
-from viewer.tags import ALL_CATEGORIES
 
 logger = logging.getLogger(__name__)
 
@@ -70,17 +69,11 @@ def export_filename(target: Target, export_date: date) -> str:
 
 
 def design_tags(target: Target) -> list[SiteObservationTag]:
-    """The target's design tags, except the 'All designs' one every design has."""
-    return list(
-        SiteObservationTag.objects.filter(
-            target=target,
-            template__category__is_hit=False,
-        )
-        .exclude(template__category__category__in=ALL_CATEGORIES)
-        .select_related("template__category")
-        .prefetch_related("site_observations")
-        .order_by("template__category__category", "tag")
-    )
+    """The target's design tags. None while the tag ontology (m2ms-2435)
+    is reverted: without it tags have no design side.
+    """
+    del target
+    return []
 
 
 def tag_field_name(tag: SiteObservationTag) -> str:

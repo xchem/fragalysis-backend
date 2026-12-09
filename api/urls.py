@@ -82,7 +82,11 @@ router.register(
     viewer_views.SiteObservationTagView,
     basename='siteobservation_tag',
 )
-router.register("tag_template", viewer_views.TagTemplateView, basename='tag_template')
+router.register(
+    "session_project_tag",
+    viewer_views.SessionProjectTagView,
+    basename='session_project_tag',
+)
 
 # Download a zip file of the requested contents
 router.register(

@@ -7,7 +7,6 @@ class Migration(migrations.Migration):
 
     dependencies = [
         ('viewer', '0176_separate_virtual_observation_poses'),
-        ('viewer', '0178_tag_template_required'),
     ]
 
     operations = [

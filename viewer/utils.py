@@ -35,13 +35,8 @@ from .models import (
     SiteObservation,
     SiteObservationTag,
     SiteObvsSiteObservationTag,
-    TagTemplate,
     Target,
 )
-
-# dump key for observation links to tags made from ontology templates,
-# these are restored by natural key (target, category, name)
-ONTOLOGY_TAG_LINKS = 'ontology_tag_links'
 
 logger = logging.getLogger(__name__)
 
@@ -243,28 +238,9 @@ def dump_curated_tags(filename: str) -> None:
     ).annotate(
         ann_site_obvs_longcode=F('site_observation__longcode')
     )
-
-    # imported here, viewer.tags imports this module
-    from viewer.tags import CLOSED_CATEGORIES  # pylint: disable=import-outside-toplevel
-
-    # the automatic tags ('All' included) aren't dumped
-    ontology_tag_links = SiteObvsSiteObservationTag.objects.filter(
-        site_obvs_tag__template__extendable=False,
-    ).exclude(
-        site_obvs_tag__template__category__category__in=CLOSED_CATEGORIES,
-    ).values(
-        ann_target_id=F('site_obvs_tag__target'),
-        ann_target_name=F('site_obvs_tag__target__title'),
-        ann_category=F('site_obvs_tag__template__category__category'),
-        ann_name=F('site_obvs_tag__template__name'),
-        ann_site_obvs_longcode=F('site_observation__longcode'),
-    )
     # fmt: on
 
     result = {}
-    if ontology_tag_links.exists():
-        result[ONTOLOGY_TAG_LINKS] = list(ontology_tag_links)
-
     for qs in (
         users,
         curated_tags,
@@ -285,9 +261,6 @@ def dump_curated_tags(filename: str) -> None:
 
 
 def restore_curated_tags(filename: str) -> None:
-    # imported here, viewer.tags imports this module
-    from viewer.tags import template_tag  # pylint: disable=import-outside-toplevel
-
     with open(filename, 'r', encoding='utf-8') as reader:
         content = json.loads(reader.read())
 
@@ -446,32 +419,6 @@ def restore_curated_tags(filename: str) -> None:
                 if data['site_obvs_tag']:
                     # tag may be missing if not restored
                     SiteObvsSiteObservationTag(**data).save()
-
-            for data in content.get(ONTOLOGY_TAG_LINKS, []):
-                try:
-                    template = TagTemplate.objects.get(
-                        category__category=data['ann_category'],
-                        name=data['ann_name'],
-                    )
-                    site_obvs = site_observations.get(
-                        longcode=data['ann_site_obvs_longcode']
-                    )
-                except (
-                    TagTemplate.DoesNotExist,
-                    SiteObservation.DoesNotExist,
-                ):
-                    logger.warning(
-                        'Cannot restore tag %s/%s on %s in %s',
-                        data['ann_category'],
-                        data['ann_name'],
-                        data['ann_site_obvs_longcode'],
-                        data['ann_target_name'],
-                    )
-                    continue
-                so_tag = template_tag(
-                    Target.objects.get(pk=data['ann_target_id']), template
-                )
-                so_tag.site_observations.add(site_obvs)
 
     except IntegrityError as exc:
         logger.error(exc)
