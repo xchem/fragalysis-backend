@@ -28,9 +28,9 @@ LIST_ENDPOINTS = [
     "/api/session-projects/",
     "/api/snapshots/",
     "/api/compound-sets/",
-    # not /api/tag_category/ or /api/tag_template/, the tag ontology is
-    # seeded by migration
+    "/api/tag_category/",
     "/api/siteobservation_tag/",
+    "/api/session_project_tag/",
 ]
 
 

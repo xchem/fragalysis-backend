@@ -23,7 +23,6 @@ from viewer.models import (
     SiteObservationQualityStatus,
 )
 from viewer.review_export import export_design_review
-from viewer.tags import get_template_tag
 
 # pylint: disable=redefined-outer-name,unused-argument
 
@@ -233,7 +232,6 @@ def test_upload_header_fields_are_not_scores(review_target):
 @pytest.mark.django_db
 def test_score_named_like_an_export_field_is_left_out(review_target):
     a = review_target.designs["a"]
-    get_template_tag(review_target, "Pose", "Scaffold")
     # e.g. a re-uploaded export
     for name, value in (
         ("quality_status", "GOOD"),
@@ -251,39 +249,9 @@ def test_score_named_like_an_export_field_is_left_out(review_target):
 
     # never renamed, so no score_... or other variants either
     assert mols["design-a"]["quality_status"] == ""
-    assert mols["design-a"]["tag_Pose_Scaffold"] == "False"
+    assert "tag_Pose_Scaffold" not in mols["design-a"]
     assert mols["design-a"]["ddG"] == "-1.0"
     assert not [k for k in mols["design-a"] if "score" in k]
-
-
-@pytest.mark.django_db
-def test_design_tags_are_true_false_columns(review_target):
-    scaffold = get_template_tag(review_target, "Pose", "Scaffold")
-    scaffold.site_observations.add(review_target.designs["a"])
-    # Fragmenstein is both an enumeration and a pose method
-    enum_frag = get_template_tag(review_target, "Enumeration Method", "Fragmenstein")
-    enum_frag.site_observations.add(review_target.designs["b"])
-    get_template_tag(review_target, "Pose Method", "Fragmenstein")
-    # hit and 'All designs' tags are not exported
-    get_template_tag(review_target, "Data type", "Fragment screen")
-    get_template_tag(review_target, "All designs", "All").site_observations.add(
-        *review_target.designs.values()
-    )
-
-    mols = _export(review_target)
-
-    a, b = mols["design-a"], mols["design-b"]
-    assert a["tag_Pose_Scaffold"] == "True"
-    assert b["tag_Pose_Scaffold"] == "False"
-    assert b["tag_Enumeration Method_Fragmenstein"] == "True"
-    assert b["tag_Pose Method_Fragmenstein"] == "False"
-    assert a["tag_Enumeration Method_Fragmenstein"] == "False"
-    tag_fields = {k for k in a if k.startswith("tag_")}
-    assert tag_fields == {
-        "tag_Pose_Scaffold",
-        "tag_Enumeration Method_Fragmenstein",
-        "tag_Pose Method_Fragmenstein",
-    }
 
 
 @pytest.mark.django_db

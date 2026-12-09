@@ -84,9 +84,8 @@ uploading the image, a client can send `image_url` and the backend downloads it
 `TARGET_BLOG_IMAGE_URL_ALLOWED_HOSTS`, because any proposal member can set it.
 
 **Sessions/snapshots** (`SessionProject`, `Snapshot`, `SessionActions`) persist a
-user's view state of a target page. **Tags** (`SiteObservationTag`, with its
-`TagTemplate` and `TagCategory`) label sets of observations, each either hits or
-designs; the tagging logic is in `viewer/tags.py`.
+user's view state of a target page. **Tags** (`Tag` subclasses in `viewer/tags.py`)
+group observations and sessions.
 
 ## Access control (read this before adding any data-exposing view)
 

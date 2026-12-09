@@ -27,6 +27,17 @@ from viewer.models import (
     ResultProperty,
     ResultValueDataType,
     SiteObservation,
+    TagCategory,
+)
+
+# the categories TagManager.tag_new_site_observations looks up
+TAG_CATEGORIES = (
+    "Other",
+    "CanonSites",
+    "ConformerSites",
+    "Quatassemblies",
+    "Crystalforms",
+    "CrystalformSites",
 )
 
 REF_CODE = "Score-x0001_A_501_v1"
@@ -52,6 +63,8 @@ def score_target(
 
     project = make_project("proposal", members=[user])
     target = make_target(project, title="Score")
+    for category in TAG_CATEGORIES:
+        TagCategory.objects.get_or_create(category=category)
     target.zip_archive = "Score_proposal"
     target.save()
 
