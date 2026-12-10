@@ -1,11 +1,12 @@
 """Tests for the design review export (POST api/design-review-export).
 
 One SDF of the target's current designs: latest quality status and its
-comment and reviewer, design tags as tag_<category>_<name> True/False, scores (exact names) from the design's source
-computed set (the most recently uploaded one it's in) and the export
-date. Exporting promotes each exported design's latest status to main.
+comment and reviewer, the tags of the design and of each inspiration,
+scores (exact names) from the design's source computed set (the most
+recently uploaded one it's in) and the export date. Exporting promotes each exported design's latest status to main.
 """
 
+import json
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -21,6 +22,9 @@ from viewer.models import (
     ResultValueDataType,
     SiteObservation,
     SiteObservationQualityStatus,
+    SiteObservationTag,
+    TagCategory,
+    Target,
 )
 from viewer.review_export import export_design_review
 
@@ -128,6 +132,19 @@ def test_exports_current_designs_with_source_upload(review_target):
 
 
 @pytest.mark.django_db
+def test_undated_set_is_not_the_newest(review_target):
+    # sets uploaded before upload_datetime was recorded have none, and
+    # Postgres sorts nulls first when descending
+    review_target.older.upload_datetime = None
+    review_target.older.save()
+
+    mols = _export(review_target)
+
+    assert mols["design-a"]["source_upload"] == "older.sdf"
+    assert mols["design-b"]["source_upload"] == "newer.sdf"
+
+
+@pytest.mark.django_db
 def test_design_removed_with_its_set_is_not_exported(review_target):
     review_target.designs["a"].delete()
     review_target.older.delete()
@@ -189,6 +206,66 @@ def test_inspirations_come_from_the_source_set_in_upload_order(review_target):
     assert mols["design-a"]["ref_mols"] == ""
 
 
+def _tag(target, category, name, *observations, prefix=None):
+    so_tag = SiteObservationTag.objects.create(
+        tag=name,
+        tag_prefix=prefix,
+        upload_name=name,
+        category=TagCategory.objects.get_or_create(category=category)[0],
+        target=target,
+    )
+    so_tag.site_observations.add(*observations)
+    return so_tag
+
+
+@pytest.mark.django_db
+def test_design_tags_are_listed_in_one_field(review_target):
+    a, b = review_target.designs["a"], review_target.designs["b"]
+    _tag(review_target, "Series", "S1", a)
+    # all tags for now, the frontend's label with the prefix
+    _tag(review_target, "CanonSites", "Pocket", a, prefix="1a")
+    _tag(review_target, "Other", "Mine", a, b)
+    # another target's tag of the same name isn't the target's
+    other = Target.objects.create(title="Other", project=review_target.project)
+    _tag(other, "Other", "Theirs", a)
+
+    mols = _export(review_target)
+
+    # by category, then label
+    assert mols["design-a"]["design_tags"] == "1a - Pocket,Mine,S1"
+    assert mols["design-b"]["design_tags"] == "Mine"
+    assert mols["design-c"]["design_tags"] == ""
+
+
+@pytest.mark.django_db
+def test_inspiration_tags_are_one_json_field_in_ref_mols_order(review_target):
+    b = review_target.designs["b"]
+    x, y = _observation("x0001a"), _observation("x0002a")
+    for insp in (y, x):
+        ComputedInspiration.objects.create(
+            site_observation=b,
+            computed_inspiration=insp,
+            computed_set=review_target.newer,
+        )
+    _tag(review_target, "CanonSites", "Pocket", x, y, prefix="1a")
+    _tag(review_target, "Other", "Good hit", x)
+
+    mol = _export(review_target)["design-b"]
+
+    assert mol["ref_mols"] == "x0002a,x0001a"
+    assert mol["ref_mol_tags"] == (
+        "{\n"
+        '  "x0002a": ["1a - Pocket"],\n'
+        '  "x0001a": ["1a - Pocket", "Good hit"]\n'
+        "}"
+    )
+    assert json.loads(mol["ref_mol_tags"]) == {
+        "x0002a": ["1a - Pocket"],
+        "x0001a": ["1a - Pocket", "Good hit"],
+    }
+    assert _export(review_target)["design-a"]["ref_mol_tags"] == "{}"
+
+
 @pytest.mark.django_db
 def test_ref_pdb_is_reference_observation_code(review_target):
     a = review_target.designs["a"]
@@ -235,6 +312,9 @@ def test_score_named_like_an_export_field_is_left_out(review_target):
     # e.g. a re-uploaded export
     for name, value in (
         ("quality_status", "GOOD"),
+        ("design_tags", "Scaffold"),
+        ("ref_mol_tags", "A1"),
+        # no longer a name the export uses
         ("tag_Pose_Scaffold", "True"),
         ("ddG", "-1.0"),
     ):
@@ -249,7 +329,9 @@ def test_score_named_like_an_export_field_is_left_out(review_target):
 
     # never renamed, so no score_... or other variants either
     assert mols["design-a"]["quality_status"] == ""
-    assert "tag_Pose_Scaffold" not in mols["design-a"]
+    assert mols["design-a"]["design_tags"] == ""
+    assert mols["design-a"]["ref_mol_tags"] == "{}"
+    assert mols["design-a"]["tag_Pose_Scaffold"] == "True"
     assert mols["design-a"]["ddG"] == "-1.0"
     assert not [k for k in mols["design-a"] if "score" in k]
 

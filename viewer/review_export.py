@@ -16,6 +16,7 @@ quality status (the one in the SDF) becomes its main status. Designs left
 out of the SDF (unreadable mol) keep their main status.
 """
 
+import json
 import logging
 from collections import defaultdict
 from datetime import date
@@ -23,7 +24,7 @@ from io import StringIO
 from pathlib import Path
 
 from django.db import transaction
-from django.db.models import Prefetch
+from django.db.models import F, Prefetch
 from rdkit import Chem
 
 from viewer.cset_upload import HEADER_MOL_FIELDS
@@ -33,13 +34,11 @@ from viewer.models import (
     Result,
     SiteObservation,
     SiteObservationQualityStatus,
-    SiteObservationTag,
+    SiteObvsSiteObservationTag,
     Target,
 )
 
 logger = logging.getLogger(__name__)
-
-TAG_PREFIX = "tag_"
 
 # fields every exported molecule has
 FIXED_FIELDS = (
@@ -52,6 +51,8 @@ FIXED_FIELDS = (
     "quality_status",
     "quality_comment",
     "user_id",
+    "design_tags",
+    "ref_mol_tags",
     "export_date",
 )
 
@@ -61,27 +62,55 @@ def is_reserved(name: str) -> bool:
     re-uploaded export) is left out rather than renamed, so field names
     stay exactly what they are.
     """
-    return name in FIXED_FIELDS or name.startswith(TAG_PREFIX)
+    return name in FIXED_FIELDS
 
 
 def export_filename(target: Target, export_date: date) -> str:
     return f"{target.title}_design_review_{export_date.isoformat()}.sdf"
 
 
-def design_tags(target: Target) -> list[SiteObservationTag]:
-    """The target's design tags. None while the tag ontology (m2ms-2435)
-    is reverted: without it tags have no design side.
+def inspiration_tags(codes_and_tags: list[tuple[str, list[str]]]) -> str:
+    """JSON object of each inspiration's code and its tags, one inspiration
+    per line in ref_mols order:
+
+    {
+      "x0002a": ["1a - Pocket"],
+      "x0001a": ["1a - Pocket", "Good hit"]
+    }
+
+    An SDF value ends at a blank line; this never has one.
     """
-    del target
-    return []
+    if not codes_and_tags:
+        return "{}"
+    lines = [
+        f"  {json.dumps(code)}: {json.dumps(labels)}" for code, labels in codes_and_tags
+    ]
+    return "{\n" + ",\n".join(lines) + "\n}"
 
 
-def tag_field_name(tag: SiteObservationTag) -> str:
-    """tag_<category>_<name>, always with the category: names repeat
-    across categories (Fragmenstein is both an enumeration and a pose
-    method), the pair doesn't.
+def tag_label(prefix: str | None, name: str) -> str:
+    """The tag as the frontend shows it."""
+    return f"{prefix} - {name}" if prefix else name
+
+
+def observation_tags(target: Target) -> dict[int, list[str]]:
+    """The labels of each observation's tags, designs and inspirations
+    alike, by category and label.
+
+    All of the target's tags for now, to be restricted to design tags.
     """
-    return f"{TAG_PREFIX}{tag.tag_category.category}_{tag.tag}"
+    tags: dict[int, list[tuple[str, str]]] = defaultdict(list)
+    memberships = SiteObvsSiteObservationTag.objects.filter(
+        site_obvs_tag__target=target
+    ).values_list(
+        "site_observation_id",
+        "site_obvs_tag__category__category",
+        "site_obvs_tag__tag_prefix",
+        "site_obvs_tag__tag",
+    )
+    for so_id, category, prefix, name in memberships:
+        tags[so_id].append((category or "", tag_label(prefix, name)))
+    return {so_id: [k[1] for k in sorted(labels)] for so_id, labels in tags.items()}
 
 
 def current_designs(target: Target) -> list[SiteObservation]:
@@ -102,8 +131,10 @@ def current_designs(target: Target) -> list[SiteObservation]:
             ),
             Prefetch(
                 "computed_set",
+                # sets from before upload_datetime was recorded have
+                # none: they are the oldest, not the newest
                 queryset=ComputedSet.objects.filter(target=target).order_by(
-                    "-upload_datetime", "-id"
+                    F("upload_datetime").desc(nulls_last=True), "-id"
                 ),
                 to_attr="csets_newest_first",
             ),
@@ -154,11 +185,11 @@ def ref_pdb(so: SiteObservation) -> str:
 
 def inspirations(
     designs: list[SiteObservation], source_csets: dict[int, ComputedSet]
-) -> dict[int, list[str]]:
-    """Codes of each design's inspirations in its source set, in upload
-    order (the order of ref_mols).
+) -> dict[int, list[SiteObservation]]:
+    """Each design's inspirations in its source set, in upload order (the
+    order of ref_mols).
     """
-    codes: dict[int, list[str]] = defaultdict(list)
+    found: dict[int, list[SiteObservation]] = defaultdict(list)
     qs = (
         ComputedInspiration.objects.filter(
             site_observation__in=designs,
@@ -172,8 +203,8 @@ def inspirations(
         if source is None or insp.computed_set_id != source.pk:
             # inspiration from another set the design is also in
             continue
-        codes[insp.site_observation_id].append(insp.computed_inspiration.code)
-    return codes
+        found[insp.site_observation_id].append(insp.computed_inspiration)
+    return found
 
 
 def promote_to_main(statuses: list[SiteObservationQualityStatus]) -> None:
@@ -209,22 +240,23 @@ def export_design_review(target: Target, export_date: date) -> str:
     - quality_status, quality_comment, user_id: the most recent quality
       status, its comment and who set it, empty if the design hasn't been
       reviewed
-    - tag_<category>_<name>: True/False for every design tag of the target
+    - design_tags: comma separated labels of the design's tags
+    - ref_mol_tags: JSON object of each inspiration's code and its tag
+      labels, in ref_mols order (see inspiration_tags())
     - <score name>: raw values from the source set, exact upload names;
-      scores named like the fields above, or tag_..., are left out
+      scores named like the fields above are left out
     - export_date
 
     The exported quality statuses become main (see promote_to_main), in
     the same transaction: if the export fails nothing is promoted.
     """
     designs = current_designs(target)
-    tags = design_tags(target)
-    tagged = {t.pk: {so.pk for so in t.site_observations.all()} for t in tags}
+    tags = observation_tags(target)
 
     source_csets = {
         so.pk: so.csets_newest_first[0] for so in designs if so.csets_newest_first
     }
-    insp_codes = inspirations(designs, source_csets)
+    insps = inspirations(designs, source_csets)
 
     results = list(
         Result.objects.filter(
@@ -287,7 +319,7 @@ def export_design_review(target: Target, export_date: date) -> str:
         mol.SetProp("_Name", so.virtual_molecule_name or so.virtual_name or "")
         mol.SetProp("fragalysis_id", str(so.pk))
         mol.SetProp("virtual_name", so.virtual_name or "")
-        mol.SetProp("ref_mols", ",".join(insp_codes[so.pk]))
+        mol.SetProp("ref_mols", ",".join(k.code or "" for k in insps[so.pk]))
         mol.SetProp("ref_pdb", ref_pdb(so))
 
         source = source_csets[so.pk]
@@ -300,8 +332,13 @@ def export_design_review(target: Target, export_date: date) -> str:
         reviewer = latest.user if latest else None
         mol.SetProp("user_id", reviewer.username if reviewer else "")
 
-        for tag in tags:
-            mol.SetProp(tag_field_name(tag), str(so.pk in tagged[tag.pk]))
+        mol.SetProp("design_tags", ",".join(tags.get(so.pk, [])))
+        mol.SetProp(
+            "ref_mol_tags",
+            inspiration_tags(
+                [(k.code or "", tags.get(k.pk, [])) for k in insps[so.pk]]
+            ),
+        )
 
         for field, value in scores[so.pk].items():
             mol.SetProp(field, value)
