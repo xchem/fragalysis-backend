@@ -95,6 +95,7 @@ from .discourse import (
 )
 from .download_structures import download_capacity_exceeded, get_download_params
 from .forms import CSetForm
+from .review_data import review_grades, review_scores
 from .review_export import export_design_review, export_filename
 from .squonk_job_file_transfer import (
     TfrFileNotFoundError,
@@ -392,6 +393,41 @@ class TargetView(mixins.UpdateModelMixin, mixins.DestroyModelMixin, ISPyBSafeQue
 
         delete_target(target)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+    def _readable_target(self, pk) -> models.Target:
+        # Read access is the target list's: public targets for anyone, the
+        # rest for project members, 404 otherwise. Not get_object(), whose
+        # IsObjectProposalMember check refuses anonymous readers of public
+        # targets.
+        return get_object_or_404(self.get_queryset(), pk=pk)
+
+    @action(
+        detail=True,
+        methods=["get"],
+        url_path="review-scores",
+        pagination_class=None,
+        filter_backends=[],
+    )
+    def review_scores(self, request, pk=None):
+        """All of the target's score definitions and scores, unpaginated
+        (Design Review, m2ms-2474). See viewer.review_data.
+        """
+        del request
+        return Response(review_scores(self._readable_target(pk)))
+
+    @action(
+        detail=True,
+        methods=["get"],
+        url_path="review-grades",
+        pagination_class=None,
+        filter_backends=[],
+    )
+    def review_grades(self, request, pk=None):
+        """All quality statuses of the target's observations, newest first,
+        unpaginated (Design Review, m2ms-2474). See viewer.review_data.
+        """
+        del request
+        return Response(review_grades(self._readable_target(pk)))
 
 
 class TargetBlogView(
