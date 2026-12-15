@@ -26,10 +26,12 @@ from openpyxl.utils import get_column_letter
 from rdkit import Chem
 
 from viewer.models import (
+    CanonSite,
     Compound,
     ComputedInspiration,
     ComputedSet,
     ComputedSetSubmitter,
+    Pose,
     Result,
     ResultProperty,
     ResultValueDataType,
@@ -51,9 +53,6 @@ from .target_loader import assign_observation_quality_status
 
 logger = logging.getLogger(__name__)
 
-
-# maximum distance between corresponding atoms in poses
-_DIST_LIMIT = 0.5
 
 EMPTY_VALUES = (
     "nan",
@@ -661,13 +660,13 @@ class MolOps:
         if isinstance(ref_so, SiteObservation):
             # code = ref_so.code
             pdb_info = ref_so.experiment.pdb_info
-            # lhs_so = ref_so
+            ref_observation = ref_so
             xtalform_site = ref_so.xtalform_site
             canon_site_conf = ref_so.canon_site_conf
         else:
             # code = None
             pdb_info = ref_so
-            # lhs_so = None
+            ref_observation = None
             xtalform_site = None
             canon_site_conf = None
 
@@ -695,6 +694,7 @@ class MolOps:
             virtual_ref_url=ref_url,
             virtual_rationale=rationale,
             virtual_pdb_info=pdb_info,
+            virtual_ref_observation=ref_observation,
         )
         new_so.save()
 
@@ -712,53 +712,11 @@ class MolOps:
         new_so.virtual_ligand_mol = str(filename)
         new_so.save()
         assign_observation_quality_status(new_so)
-        # computed_molecule.sdf_info = Chem.MolToMolBlock(mol)
-
-        # find similar observations (former computedmolecules) and
-        # add new so to the (if similar enough)
-
-        # NB! this bit was added in 1394. the code looks like it
-        # doesn't do what it was intednded to do. It did pass
-        # validation though, so I'm not sure
-
-        # existing_computed_molecules = []
-        for so in qs:
-            filepath = self._media_file(str(so.virtual_ligand_mol))
-            so_mol = Chem.MolFromMolFile(str(filepath))
-            if so_mol:
-                # find distances between corresponding atoms of the
-                # two conformers. if any one exceeds the _DIST_LIMIT,
-                # consider it to be a new SiteObservation
-                try:
-                    _, _, atom_map = Chem.rdMolAlign.GetBestAlignmentTransform(
-                        mol, so_mol
-                    )
-                except RuntimeError as exc:
-                    msg = (
-                        f"Failed to find alignment between {so.virtual_molecule_name} "
-                        + f'and {mol.GetProp("original ID")}'
-                    )
-                    logger.error(msg)
-                    raise IntegrityError(msg) from exc
-
-                molconf = mol.GetConformer()
-                kmolconf = so_mol.GetConformer()
-                small_enough = True
-                for mol_atom, so_mol_atom in atom_map:
-                    molpos = np.array(molconf.GetAtomPosition(mol_atom))
-                    so_molpos = np.array(kmolconf.GetAtomPosition(so_mol_atom))
-                    distance = np.linalg.norm(molpos - so_molpos)
-                    if distance >= _DIST_LIMIT:
-                        small_enough = False
-                        break
-                if small_enough:
-                    new_so.pose = so.pose
-                    new_so.save()
 
         compound_set.site_observations.add(new_so)
 
         logger.debug('got insp_frags: %s', insp_frags)
-        ComputedInspiration.objects.bulk_create(
+        computed_inspirations = ComputedInspiration.objects.bulk_create(
             [
                 ComputedInspiration(
                     site_observation=new_so,
@@ -769,6 +727,51 @@ class MolOps:
             ],
             ignore_conflicts=True,
         )
+
+        # designs currently have no canonical site. find one through inspirations
+        canon_sites = set(
+            [
+                k.computed_inspiration.canon_site_conf.canon_site
+                for k in computed_inspirations
+            ]
+        )
+        if len(canon_sites) == 1:
+            # all inspirations from the same canon site
+            canon_site = canon_sites.pop()
+        else:
+            # disagreement in canon site. does ref observation exitst?
+            if isinstance(ref_so, SiteObservation):
+                # yes, use ref
+                canon_site = ref_so.canon_site_conf.canon_site
+            else:
+                # no, expecting canon site to be defined in the sdf
+                if not mol.HasProp("canon_site"):
+                    raise IntegrityError(
+                        "CanonSite could not be resolved, add property"
+                        + f" 'canon_site' to {molecule_name}"
+                    )
+                canon_site_name = mol.GetProp("canon_site").strip()
+                try:
+                    canon_site = CanonSite.filter_manager.by_target(
+                        compound_set.target
+                    ).get(name=canon_site_name, superseded=False)
+                except CanonSite.DoesNotExist:
+                    raise IntegrityError(  # pylint: disable=raise-missing-from
+                        f"Molecule {molecule_name}: CanonSite '{canon_site_name}'"
+                        + f" does not exist in target {compound_set.target.title}"
+                    )
+
+        # create pose for the new virtual observation
+        p = Pose(
+            canon_site=canon_site,
+            compound=new_so.cmpd,
+            main_site_observation=new_so,
+            display_name=new_so.virtual_name,
+        )
+
+        p.save()
+        new_so.pose = p
+        new_so.save()
 
         # No update the molecule in the original file...
         add_props_to_sdf_molecule(
@@ -897,6 +900,7 @@ class MolOps:
             if key in descriptions_needed and key not in [
                 "ref_mols",
                 "ref_pdb",
+                "canon_site",
                 "index",
                 "Name",
             ]:

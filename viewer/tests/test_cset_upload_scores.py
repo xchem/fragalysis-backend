@@ -53,7 +53,9 @@ HEADER = {
 
 
 @pytest.fixture
-def score_target(settings, tmp_path, user, make_project, make_target):
+def score_target(
+    settings, tmp_path, user, make_project, make_target, make_canon_site_conf
+):
     """A target with one upload and one observation to reference."""
     media_root = tmp_path / "media"
     media_root.mkdir()
@@ -79,7 +81,11 @@ def score_target(settings, tmp_path, user, make_project, make_target):
     )
     experiment = Experiment.objects.create(experiment_upload=upload, code="Score-x0001")
     SiteObservation.objects.create(
-        code=REF_CODE, experiment=experiment, smiles="CCO", version=1
+        code=REF_CODE,
+        experiment=experiment,
+        canon_site_conf=make_canon_site_conf(experiment),
+        smiles="CCO",
+        version=1,
     )
     return target
 

@@ -95,6 +95,8 @@ from .discourse import (
 )
 from .download_structures import download_capacity_exceeded, get_download_params
 from .forms import CSetForm
+from .review_data import review_grades, review_scores
+from .review_export import export_design_review, export_filename
 from .squonk_job_file_transfer import (
     TfrFileNotFoundError,
     TfrValidationError,
@@ -391,6 +393,41 @@ class TargetView(mixins.UpdateModelMixin, mixins.DestroyModelMixin, ISPyBSafeQue
 
         delete_target(target)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+    def _readable_target(self, pk) -> models.Target:
+        # Read access is the target list's: public targets for anyone, the
+        # rest for project members, 404 otherwise. Not get_object(), whose
+        # IsObjectProposalMember check refuses anonymous readers of public
+        # targets.
+        return get_object_or_404(self.get_queryset(), pk=pk)
+
+    @action(
+        detail=True,
+        methods=["get"],
+        url_path="review-scores",
+        pagination_class=None,
+        filter_backends=[],
+    )
+    def review_scores(self, request, pk=None):
+        """All of the target's score definitions and scores, unpaginated
+        (Design Review, m2ms-2474). See viewer.review_data.
+        """
+        del request
+        return Response(review_scores(self._readable_target(pk)))
+
+    @action(
+        detail=True,
+        methods=["get"],
+        url_path="review-grades",
+        pagination_class=None,
+        filter_backends=[],
+    )
+    def review_grades(self, request, pk=None):
+        """All quality statuses of the target's observations, newest first,
+        unpaginated (Design Review, m2ms-2474). See viewer.review_data.
+        """
+        del request
+        return Response(review_grades(self._readable_target(pk)))
 
 
 class TargetBlogView(
@@ -3257,6 +3294,45 @@ class DownloadComputedSetView(ISPyBSafeQuerySet):
             'attachment; filename="%s"' % f'{computed_set.name}.zip'
         )
         response['Content-Length'] = zip_buffer.getbuffer().nbytes
+        return response
+
+
+class DesignReviewExportView(viewsets.ViewSet):
+    """The review of a target's designs as SDF (api/design-review-export).
+
+    POST with target_id in the body (JSON or form). A POST, not a GET,
+    because the export isn't read-only: the exported (latest) quality
+    statuses become main statuses. Access is the upload rule (project
+    membership, not checked when AUTHENTICATE_UPLOAD is off), see
+    viewer.permissions.authorise_target_write. See viewer.review_export
+    for the contents.
+    """
+
+    def create(self, request, *args, **kwargs):
+        del args, kwargs
+
+        target_id = str(request.data.get('target_id', ''))
+        if not target_id.isdigit():
+            return Response(
+                {'target_id': ['A numeric target_id is required']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        target = get_object_or_404(models.Target, pk=int(target_id))
+        authorise_target_write(request, target)
+
+        export_date = datetime.now(timezone.utc).date()
+        logger.info(
+            'User "%s" exporting design review of %s',
+            request.user.username,
+            target.title,
+        )
+        sdf = export_design_review(target, export_date)
+
+        response = HttpResponse(sdf, content_type='chemical/x-mdl-sdfile')
+        response[
+            'Content-Disposition'
+        ] = f'attachment; filename="{export_filename(target, export_date)}"'
         return response
 
 

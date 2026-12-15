@@ -2957,6 +2957,10 @@ class TargetLoader:
         pose_groups = SiteObservation.filter_manager.by_target(
             self.target,
         ).exclude(
+            # virtual observations (computed sets) get poses of their
+            # own on upload, never experimental ones
+            experiment__isnull=True,
+        ).exclude(
             canon_site_conf__canon_site__isnull=True,
         ).exclude(
             cmpd__isnull=True,
@@ -2971,12 +2975,19 @@ class TargetLoader:
         ).values_list("obvs", flat=True)
         # fmt: on
 
+        # poses of virtual observations are never candidates
+        experimental_poses = Pose.objects.exclude(
+            main_site_observation__in=SiteObservation.objects.filter(
+                experiment__isnull=True,
+            ),
+        )
+
         for group in pose_groups:
             pose_items = SiteObservation.objects.filter(pk__in=group)
             sample = pose_items.first()
             # check for existing group
             try:
-                pose = Pose.objects.get(
+                pose = experimental_poses.get(
                     canon_site=sample.canon_site_conf.canon_site,
                     compound=sample.cmpd,
                 )
