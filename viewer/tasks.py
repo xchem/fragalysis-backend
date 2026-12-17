@@ -28,6 +28,7 @@ from .download_structures import create_download
 from .models import ComputedSet, JobFileTransfer, JobRequest, SiteObservation
 from .squonk_job_file_transfer import process_file_transfer
 from .squonk_job_file_upload import get_upload_sub_directory, process_compound_set_file
+from .target_export import build_target_export
 from .target_set_upload import validate_target
 from .utils import delete_media_sub_directory
 
@@ -483,3 +484,11 @@ def task_create_download(
     )
     create_download(download_link_id, task=self, use_zip=use_zip)
     logger.info('TASK %s create_download_link completed', self.request.id)
+
+
+@celery_app.task(bind=True)
+def task_export_target(self, export_id: int):
+    """Build the archive of a TargetExport record (viewer.target_export)."""
+    logger.info('TASK %s export_target launched, export=%s', self.request.id, export_id)
+    build_target_export(export_id, task_id=self.request.id)
+    logger.info('TASK %s export_target completed', self.request.id)

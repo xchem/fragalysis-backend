@@ -90,6 +90,9 @@ router.register(
 
 # Download a zip file of the requested contents
 router.register(
+    "target_export", viewer_views.TargetExportView, basename='target_export'
+)
+router.register(
     "download_structures",
     viewer_views.DownloadStructuresView,
     basename='download_structures',

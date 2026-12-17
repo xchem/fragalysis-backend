@@ -72,6 +72,7 @@ from viewer.squonk2_agent import (
     get_squonk2_agent,
 )
 from viewer.target_delete import delete_target
+from viewer.target_export import ExportCapacityError, start_target_export
 from viewer.target_loader import (
     split_version,
     validate_data_version,
@@ -1779,6 +1780,159 @@ class DownloadStructuresView(
             url = reverse('viewer:task_status', kwargs={'task_id': task.task_id})
 
         return Response({'task_status_url': url}, status=status.HTTP_202_ACCEPTED)
+
+
+class TargetExportView(viewsets.ViewSet):
+    """Build and download whole-target archives (viewer.target_transfer), for
+    restoring a target on a developer stack with ``import_target``.
+
+    POST {"target": <id>} starts an export, or returns the one already building
+    for that target. GET <id>/ reports its status, GET <id>/download/ serves the
+    archive once it is READY. GET lists the exports the caller can see.
+
+    The caller must be a member of the target's project. An archive holds the
+    whole target, every user's sessions, snapshots and usernames included, so a
+    public project's target needs membership too.
+    """
+
+    lookup_field = "uid"
+    lookup_value_regex = "[0-9a-f-]{36}"
+
+    def _refusal(self, request) -> Optional[Response]:
+        if not request.user.is_authenticated:
+            return Response(
+                {"error": "Log in to export targets"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return None
+
+    def _proposals(self, request) -> set:
+        return set(
+            _ISPYB_SAFE_QUERY_SET.get_proposals_for_user(
+                request.user, restrict_public_to_membership=True
+            )
+        )
+
+    def _visible(self, request):
+        # Exports whose target is gone aren't visible: nothing says who may see them.
+        return models.TargetExport.objects.select_related("user").filter(
+            target__project__title__in=self._proposals(request)
+        )
+
+    def _body(self, export) -> dict:
+        body = {
+            "id": str(export.uid),
+            "target": export.target_id,
+            "target_title": export.target_title,
+            "project_title": export.project_title,
+            "requested_by": export.user.username if export.user else None,
+            "status": export.status,
+            "created": export.created,
+            "finished": export.finished,
+            "file_name": export.file_name,
+            "file_size": export.file_size,
+            "warnings": export.warnings,
+            "error": export.error,
+            "url": reverse("target_export-detail", kwargs={"uid": export.uid}),
+            "download_url": None,
+        }
+        if export.status == models.TargetExport.READY:
+            body["download_url"] = reverse(
+                "target_export-download", kwargs={"uid": export.uid}
+            )
+        return body
+
+    def _get(self, request, uid):
+        return self._visible(request).filter(uid=uid).first()
+
+    def list(self, request):
+        if refusal := self._refusal(request):
+            return refusal
+        exports = self._visible(request).order_by("-created")
+        if target_id := request.query_params.get("target"):
+            if not target_id.isdigit():
+                return Response(
+                    {"error": "target must be a target id"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            exports = exports.filter(target_id=int(target_id))
+        return Response([self._body(e) for e in exports])
+
+    def create(self, request):
+        if refusal := self._refusal(request):
+            return refusal
+        target_id = request.data.get("target")
+        if not str(target_id).isdigit():
+            return Response(
+                {"error": "target must be a target id"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        target = (
+            models.Target.objects.select_related("project")
+            .filter(pk=int(target_id), project__title__in=self._proposals(request))
+            .first()
+        )
+        if target is None:
+            # Same answer whether the target is missing or not the caller's.
+            return Response(
+                {"error": f"Target {target_id} not found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        try:
+            export, started = start_target_export(target, request.user)
+        except ExportCapacityError as exc:
+            return Response(
+                {"error": f"{exc}. Please try again later."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+        logger.info(
+            'User "%s" %s export %s of target %s',
+            request.user.username,
+            "started" if started else "joined",
+            export.uid,
+            target.title,
+        )
+        return Response(self._body(export), status=status.HTTP_202_ACCEPTED)
+
+    def retrieve(self, request, uid=None):
+        if refusal := self._refusal(request):
+            return refusal
+        export = self._get(request, uid)
+        if export is None:
+            return Response(
+                {"error": "Export not found"}, status=status.HTTP_404_NOT_FOUND
+            )
+        return Response(self._body(export))
+
+    @action(detail=True, methods=["get"])
+    def download(self, request, uid=None):
+        if refusal := self._refusal(request):
+            return refusal
+        export = self._get(request, uid)
+        if export is None:
+            return Response(
+                {"error": "Export not found"}, status=status.HTTP_404_NOT_FOUND
+            )
+        if export.status != models.TargetExport.READY:
+            return Response(
+                {"error": f"The export is {export.status}, not READY"},
+                status=status.HTTP_409_CONFLICT,
+            )
+        logger.info(
+            'User "%s" downloading target export %s (%s)',
+            request.user.username,
+            export.uid,
+            export.file_name,
+        )
+        # nginx serves the file (location /target_exports/ in django_nginx.conf),
+        # so Django doesn't stream gigabytes.
+        response = HttpResponse()
+        response["Content-Type"] = "application/gzip"
+        response[
+            "X-Accel-Redirect"
+        ] = f"/target_exports/{export.uid}/{export.file_name}"
+        response["Content-Disposition"] = f'attachment; filename="{export.file_name}"'
+        return response
 
 
 def _upload_tas_authorisation_response(request, target_access_string):

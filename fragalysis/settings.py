@@ -591,6 +591,21 @@ DOWNLOAD_TASK_MAX_RUNTIME_M: int = int(
     os.environ.get("DOWNLOAD_TASK_MAX_RUNTIME_M", "60")
 )
 
+# Whole-target archives built through /api/target_export/ (viewer.target_export).
+# Hours a finished archive is kept before the cleanup scheduler removes it.
+# Archives can be several GB, so keep this short on stacks with little disk.
+TARGET_EXPORT_KEEP_H: int = int(os.environ.get("TARGET_EXPORT_KEEP_H", "24"))
+# Minutes an export task may run before it is presumed lost (its worker died)
+# and given up on. A lost export blocks new exports of its target until then.
+TARGET_EXPORT_MAX_RUNTIME_M: int = int(
+    os.environ.get("TARGET_EXPORT_MAX_RUNTIME_M", "180")
+)
+# Exports that may be building at once across the stack. Each one occupies a
+# celery worker and needs disk for the archive; further requests get HTTP 429.
+TARGET_EXPORT_MAX_CONCURRENT: int = int(
+    os.environ.get("TARGET_EXPORT_MAX_CONCURRENT", "2")
+)
+
 # Upper bound (as a percentage of the celery workers' total prefork capacity)
 # on the number of concurrent download-build tasks the stack will accept.
 # When the count of in-progress DownloadLinks records reaches this fraction of

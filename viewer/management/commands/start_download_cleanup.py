@@ -5,6 +5,9 @@ A soft removal marks records as "expired" and a hard removal removes the underly
 files for "expired" records that have been expired for a significant time. The
 "lost task" removal expires in-progress records whose Celery task has crashed or
 been lost (so they will never finish).
+
+A fourth task removes old whole-target archives (TargetExport) and gives up on
+exports whose task was lost.
 """
 import signal
 
@@ -17,6 +20,7 @@ from viewer.download_structures import (
     hard_erase_out_of_date_download_records,
     soft_erase_out_of_date_download_records,
 )
+from viewer.target_export import expire_target_exports
 
 _INTERVAL_S: int = settings.DOWNLOAD_CLEANUP_INTERVAL_M * 60
 
@@ -47,6 +51,11 @@ class Command(BaseCommand):
         scheduler_module.add_service_job(
             'download_cleanup.expire_lost',
             expire_lost_download_records,
+            _INTERVAL_S,
+        )
+        scheduler_module.add_service_job(
+            'target_export_cleanup.expire',
+            expire_target_exports,
             _INTERVAL_S,
         )
         scheduler_module.start()
