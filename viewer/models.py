@@ -1700,6 +1700,59 @@ class DownloadLinks(models.Model):
         ]
 
 
+class TargetExport(models.Model):
+    """A whole-target archive (viewer.target_transfer.export_target) built for
+    download through /api/target_export/.
+
+    The record outlives its archive and its target, as a record of who exported
+    what. Its state is not stored but follows from the timestamps (see status).
+    """
+
+    BUILDING = "BUILDING"
+    READY = "READY"
+    FAILED = "FAILED"
+    EXPIRED = "EXPIRED"
+
+    # Names the archive's directory, MEDIA_ROOT/target_exports/<uid>/
+    uid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    target = models.ForeignKey(Target, null=True, on_delete=models.SET_NULL)
+    # Kept so the record still says what was exported once the target is gone
+    target_title = models.TextField()
+    project_title = models.TextField()
+    user = models.ForeignKey(User, null=True, on_delete=models.SET_NULL)
+    task_id = models.TextField(null=True)
+    created = models.DateTimeField(auto_now_add=True)
+    # Set when the archive is complete; file_name is its basename
+    finished = models.DateTimeField(null=True)
+    file_name = models.TextField(null=True)
+    file_size = models.BigIntegerField(null=True)
+    # Export warnings (missing files, cleared references)
+    warnings = models.JSONField(default=list)
+    # Why the export failed, or why its task was given up on
+    error = models.TextField(null=True)
+    # Set when the archive was removed from disk
+    expired = models.DateTimeField(null=True)
+
+    def __str__(self) -> str:
+        return f"{self.uid}"
+
+    def __repr__(self) -> str:
+        return "<TargetExport %r %r %r>" % (self.uid, self.target_title, self.status)
+
+    @property
+    def status(self) -> str:
+        if self.error:
+            return self.FAILED
+        if self.expired:
+            return self.EXPIRED
+        if self.finished:
+            return self.READY
+        return self.BUILDING
+
+    def directory(self) -> Path:
+        return Path(settings.MEDIA_ROOT) / "target_exports" / str(self.uid)
+
+
 class TagCategory(models.Model):
     category = models.CharField(
         max_length=50, unique=True, help_text="The name of the tag category"
