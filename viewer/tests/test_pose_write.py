@@ -215,3 +215,139 @@ def test_outsider_cannot_create_pose(api_client, outsider, graph):
     assert response.status_code == 403, response.content
     graph["second"].refresh_from_db()
     assert graph["second"].pose == graph["pose"]
+
+
+def test_member_takes_main_from_singleton_pose(api_client, member, graph):
+    """Making another singleton pose's main this pose's main releases it.
+
+    ``validate()`` allows it (the other pose would be left empty), but
+    ``update()`` never deleted the other pose, so the one-to-one
+    ``main_site_observation`` raised an IntegrityError (400).
+    """
+    api_client.force_authenticate(user=member)
+    pose = graph["pose"]
+    third = graph["third"]
+
+    response = api_client.patch(
+        f"{_ENDPOINT}{pose.id}/",
+        {
+            "site_observations": [graph["first"].id, graph["second"].id, third.id],
+            "main_site_observation": third.id,
+        },
+        format="json",
+    )
+
+    assert response.status_code == 200, response.content
+    pose.refresh_from_db()
+    third.refresh_from_db()
+    assert pose.main_site_observation == third
+    assert third.pose == pose
+    assert not Pose.objects.filter(id=graph["other_pose"].id).exists()
+
+
+def test_partial_patch_moves_observation_in_and_makes_it_main(
+    api_client, member, graph
+):
+    """``{main_site_observation: X}`` alone moves X into the pose too."""
+    api_client.force_authenticate(user=member)
+    other_pose = graph["other_pose"]
+    second = graph["second"]
+
+    response = api_client.patch(
+        f"{_ENDPOINT}{other_pose.id}/",
+        {"main_site_observation": second.id},
+        format="json",
+    )
+
+    assert response.status_code == 200, response.content
+    other_pose.refresh_from_db()
+    second.refresh_from_db()
+    assert other_pose.main_site_observation == second
+    assert second.pose == other_pose
+    assert set(other_pose.site_observations.all()) == {graph["third"], second}
+    # the pose it left keeps its own main
+    graph["pose"].refresh_from_db()
+    assert graph["pose"].main_site_observation == graph["first"]
+
+
+def test_partial_patch_takes_main_of_singleton_pose(api_client, member, graph):
+    api_client.force_authenticate(user=member)
+    pose = graph["pose"]
+    third = graph["third"]
+
+    response = api_client.patch(
+        f"{_ENDPOINT}{pose.id}/",
+        {"main_site_observation": third.id},
+        format="json",
+    )
+
+    assert response.status_code == 200, response.content
+    pose.refresh_from_db()
+    third.refresh_from_db()
+    assert pose.main_site_observation == third
+    assert third.pose == pose
+    assert not Pose.objects.filter(id=graph["other_pose"].id).exists()
+
+
+def test_main_missing_from_explicit_observation_list_is_rejected(
+    api_client, member, graph
+):
+    api_client.force_authenticate(user=member)
+    pose = graph["pose"]
+
+    response = api_client.patch(
+        f"{_ENDPOINT}{pose.id}/",
+        {
+            "site_observations": [graph["first"].id, graph["second"].id],
+            "main_site_observation": graph["third"].id,
+        },
+        format="json",
+    )
+
+    assert response.status_code == 400, response.content
+    assert "main_site_observation" in response.json()
+    graph["third"].refresh_from_db()
+    assert graph["third"].pose == graph["other_pose"]
+
+
+def test_main_of_another_compound_is_rejected(api_client, member, graph):
+    api_client.force_authenticate(user=member)
+    pose = graph["pose"]
+    third = graph["third"]
+    third.cmpd = Compound.objects.create(
+        smiles="CCN", inchi="InChI=1S/C2H7N", project=graph["compound"].project
+    )
+    third.save()
+
+    response = api_client.patch(
+        f"{_ENDPOINT}{pose.id}/",
+        {"main_site_observation": third.id},
+        format="json",
+    )
+
+    assert response.status_code == 400, response.content
+    pose.refresh_from_db()
+    assert pose.main_site_observation == graph["first"]
+    assert Pose.objects.filter(id=graph["other_pose"].id).exists()
+
+
+def test_pose_write_clears_site_observation_cache(
+    api_client, member, graph, monkeypatch
+):
+    """Moving observations changes their ``pose`` field, which the cached
+    site-observation list exposes, so pose writes must clear that cache too.
+    """
+    cleared: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        "viewer.views.clear_view_cache", lambda *prefixes: cleared.append(prefixes)
+    )
+    api_client.force_authenticate(user=member)
+
+    response = api_client.patch(
+        f"{_ENDPOINT}{graph['other_pose'].id}/",
+        {"main_site_observation": graph["second"].id},
+        format="json",
+    )
+
+    assert response.status_code == 200, response.content
+    assert cleared == [("pose", "site-observation")]

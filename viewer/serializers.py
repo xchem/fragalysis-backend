@@ -1173,9 +1173,17 @@ class PoseSerializer(ValidateProjectMixin, serializers.ModelSerializer):
     def get_main_site_observation_cmpd_code(self, obj):
         return obj.main_site_observation.cmpd.compound_code
 
-    def update_pose_main_observation(self, main_obvs):
-        if main_obvs.pose.site_observations.count() == 1:
-            main_obvs.pose.delete()
+    def update_pose_main_observation(self, main_obvs, instance=None):
+        """Release main_obvs from the pose it is currently main of.
+
+        Validation only lets through a main observation that is already
+        main elsewhere when that other pose holds it alone, so the pose
+        would be left empty anyway: delete it to free the one-to-one.
+        """
+        old_pose = getattr(main_obvs, 'main_pose', None) if main_obvs else None
+        if old_pose and old_pose != instance:
+            if old_pose.site_observations.count() == 1:
+                old_pose.delete()
 
     def remove_empty_poses(self, pose):
         # fmt: off
@@ -1214,7 +1222,9 @@ class PoseSerializer(ValidateProjectMixin, serializers.ModelSerializer):
 
         try:
             with transaction.atomic():
-                # TODO: func here to release the main
+                self.update_pose_main_observation(
+                    validated_data.get('main_site_observation'), instance
+                )
                 pose = super().update(instance, validated_data)
                 pose.save()
                 self.remove_empty_poses(pose)
@@ -1255,7 +1265,8 @@ class PoseSerializer(ValidateProjectMixin, serializers.ModelSerializer):
         # they're missing, not simply undefined. not sure why the
         # serializer isn't doing this here
         instance = getattr(self, 'instance', None)
-        if 'site_observations' not in data.keys():
+        observations_sent = 'site_observations' in data.keys()
+        if not observations_sent:
             data['site_observations'] = (
                 instance.site_observations.all() if instance else []
             )
@@ -1291,6 +1302,20 @@ class PoseSerializer(ValidateProjectMixin, serializers.ModelSerializer):
                     'Requested main_site_observation already the main observation '
                     + f'in pose {main_pose.display_name}'
                 )
+
+        # The main observation must be one of the pose's observations.
+        # When the request doesn't list them, setting a main means "move
+        # it into this pose and make it main". When it does list them,
+        # the list is authoritative and a main missing from it is an error.
+        main_obvs = data['main_site_observation']
+        if main_obvs and main_obvs not in data['site_observations']:
+            if observations_sent:
+                messages['main_site_observation'].append(
+                    f'Observation {main_obvs.code} cannot be main because '
+                    + 'it is not among the pose\'s site_observations'
+                )
+            else:
+                data['site_observations'] = [*data['site_observations'], main_obvs]
 
         for so in data['site_observations']:
             all_good = True
