@@ -1433,17 +1433,19 @@ class PoseView(
     def retrieve(self, request, *args, **kwargs):
         return super().retrieve(request, *args, **kwargs)
 
+    # Pose writes move observations between poses, changing the `pose`
+    # field the cached site-observation list exposes.
     def perform_create(self, serializer):
         super().perform_create(serializer)
-        clear_view_cache("pose")
+        clear_view_cache("pose", "site-observation")
 
     def perform_update(self, serializer):
         super().perform_update(serializer)
-        clear_view_cache("pose")
+        clear_view_cache("pose", "site-observation")
 
     def perform_destroy(self, instance):
         super().perform_destroy(instance)
-        clear_view_cache("pose")
+        clear_view_cache("pose", "site-observation")
 
 
 class SessionProjectTagView(
