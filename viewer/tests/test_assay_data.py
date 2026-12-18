@@ -29,6 +29,15 @@ from viewer.assay_data import (
         (">5.0", ">", "5.0"),
         (".5", None, ".5"),
         ("-3.2", None, "-3.2"),
+        ("1e-5", None, "1e-5"),
+        ("1.5E+3", None, "1.5E+3"),
+        ("-2.5e2", None, "-2.5e2"),
+        (".5e1", None, ".5e1"),
+        ("< 1e-6", "<", "1e-6"),
+        (">=2.5E-3", ">=", "2.5E-3"),
+        (" <= 5.0 ", "<=", "5.0"),
+        ("+3.", None, "+3."),
+        (1e-05, None, "1e-05"),
     ],
 )
 def test_process_float_value_parses(value, modifier, parsed):
@@ -40,13 +49,33 @@ def test_process_float_value_parses(value, modifier, parsed):
     assert math.isnan(error_msg)
 
 
-def test_process_float_value_unparsable():
-    raw, mod, val, parsing_error, error_msg = process_float_value("abc")
-    assert raw == "abc"
+@pytest.mark.parametrize(
+    "value",
+    [
+        "abc",
+        "1.2abc",
+        "1e",
+        "1e+",
+        "e5",
+        "<",
+        "<<5",
+        "5 5",
+        "=5",
+        "1.2.3",
+        "",
+        "nan",
+        "1e309",
+        "<1e309",
+        "-1e309",
+    ],
+)
+def test_process_float_value_unparsable(value):
+    raw, mod, val, parsing_error, error_msg = process_float_value(value)
+    assert raw == value
     assert mod is None
     assert val is None
     assert parsing_error is True
-    assert error_msg == "Unable to parse abc to float"
+    assert error_msg == f"Unable to parse {value} to float"
 
 
 @pytest.mark.parametrize(
@@ -58,6 +87,17 @@ def test_process_float_value_unparsable():
         ("<5", "<", "5"),
         (">5", ">", "5"),
         ("-3", None, "-3"),
+        (" 5 ", None, "5"),
+        ("< 5", "<", "5"),
+        (" >= -3 ", ">=", "-3"),
+        ("+7", None, "+7"),
+        ("5.", None, "5"),
+        ("<=5.", "<=", "5"),
+        ("5.0", None, "5"),
+        ("42.00", None, "42"),
+        (5.0, None, "5"),
+        ("2147483647", None, "2147483647"),
+        ("-2147483648", None, "-2147483648"),
     ],
 )
 def test_process_int_value_parses(value, modifier, parsed):
@@ -69,13 +109,31 @@ def test_process_int_value_parses(value, modifier, parsed):
     assert math.isnan(error_msg)
 
 
-def test_process_int_value_unparsable():
-    raw, mod, val, parsing_error, error_msg = process_int_value("abc")
-    assert raw == "abc"
+@pytest.mark.parametrize(
+    "value",
+    [
+        "abc",
+        "5.5",
+        "5abc",
+        "1e5",
+        "5 5",
+        "<",
+        "",
+        "nan",
+        "5.01",
+        "2147483648",
+        " <=2147483648",
+        "-2147483649",
+        "9" * 5000,
+    ],
+)
+def test_process_int_value_unparsable(value):
+    raw, mod, val, parsing_error, error_msg = process_int_value(value)
+    assert raw == value
     assert mod is None
     assert val is None
     assert parsing_error is True
-    assert error_msg == "Unable to parse abc to int"
+    assert error_msg == f"Unable to parse {value} to int"
 
 
 def test_process_text_value():

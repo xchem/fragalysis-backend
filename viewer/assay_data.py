@@ -1,4 +1,5 @@
 import logging
+import math
 import re
 import uuid
 from urllib.parse import urlparse
@@ -25,8 +26,13 @@ from .models import (  # ResultUpload,
 logger = logging.getLogger(__name__)
 
 PDB_RE = re.compile(r"^[0-9][A-Za-z0-9]{3}$")
-INT_PATTERN = re.compile(r'(<=|>=|<|>)?\s*([+-]?\d+)')
-FLOAT_PATTERN = re.compile(r'(<=|>=|<|>)?\s*([+-]?(?:\d+\.\d*|\.\d+|\d+))')
+# Whole-cell patterns (fullmatch); INT_PATTERN strips an optional .0* tail.
+INT_PATTERN = re.compile(r'\s*(?:(<=|>=|<|>)\s*)?([+-]?\d+)(?:\.0*)?\s*')
+FLOAT_PATTERN = re.compile(
+    r'\s*(?:(<=|>=|<|>)\s*)?([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*'
+)
+MIN_INT32 = -(2**31)
+MAX_INT32 = 2**31 - 1
 ERROR_COLUMN = 'error'
 
 
@@ -58,16 +64,16 @@ def load_file(filename: str, header_contains_data_types=False):
 def process_float_value(x):
     """Process float value in cell.
 
-    Understands values with <,>,=< and >= prefix.
+    Understands values with <,>,<= and >= prefix and scientific notation.
     Return tuple:
-    (original value, prefix, float value, error)
+    (original value, prefix, float value, parsing error, error message)
     """
-    try:
-        groups = re.match(FLOAT_PATTERN, str(x)).groups()  # type: ignore[union-attr]
-        return x, groups[0], groups[1], False, np.nan
-    except AttributeError:
-        # fully string value probably
-        return x, None, None, True, f'Unable to parse {x} to float'
+    match = FLOAT_PATTERN.fullmatch(str(x))
+    if match is not None:
+        modifier, value = match.groups()
+        if math.isfinite(float(value)):
+            return x, modifier, value, False, np.nan
+    return x, None, None, True, f'Unable to parse {x} to float'
 
 
 def process_float(df, column, id_column):
@@ -168,18 +174,22 @@ def process_link(df, column, id_column):
 
 
 def process_int_value(x):
-    """Process float value in cell.
+    """Process int value in cell.
 
-    Understands values with <,>,=< and >= prefix.
+    Understands values with <,>,<= and >= prefix.
     Return tuple:
-    (original value, prefix, float value, error)
+    (original value, prefix, int value, parsing error, error message)
     """
-    try:
-        groups = re.match(INT_PATTERN, str(x)).groups()  # type: ignore[union-attr]
-        return x, groups[0], groups[1], False, np.nan
-    except AttributeError:
-        # fully string value probably
-        return x, None, None, True, f'Unable to parse {x} to int'
+    match = INT_PATTERN.fullmatch(str(x))
+    if match is not None:
+        modifier, value = match.groups()
+        try:
+            parsed = int(value)
+        except ValueError:
+            parsed = None
+        if parsed is not None and MIN_INT32 <= parsed <= MAX_INT32:
+            return x, modifier, value, False, np.nan
+    return x, None, None, True, f'Unable to parse {x} to int'
 
 
 def process_integer(df, column, id_column):
